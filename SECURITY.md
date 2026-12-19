@@ -1,44 +1,27 @@
-# Security policy
+# Security
 
-## Reporting a vulnerability
+Sharing gives the Discord application's owner the ability to prompt a real
+local agent. Commands permitted by the current sandbox can run without any
+additional prompt. Use a dedicated account, a low-risk project and one
+private text channel per agent. Do not pair equipment-control sessions.
 
-Do not disclose webhook credentials, private Discord content, Codex lifecycle
-payloads, or exploitable details in a public issue.
+Prefer dedicated bots for distinct sender names and permissions. With
+`--share-bot`, each connection can receive events for every channel the bot
+can see. Local filtering keeps conversations separate, but a token holder
+can act as that bot across all its channels. Share only among trusted
+machines. Local bot, channel and thread locks do not span computers or users.
 
-After this repository is hosted on GitHub, use a private GitHub Security
-Advisory to report vulnerabilities. Until a private reporting destination is
-published, rotate any affected webhook immediately and avoid sharing the
-credential or payload.
+Everyone who can see the channel, including server administrators, can see
+mirrored content. Review channel access, command arguments, project paths
+and integrations before sharing. Filtering is best effort, not a guarantee.
+Keep the bot token, server keys and state outside the project and restrict
+filesystem access. A process running under the same account may read them.
 
-Include:
+Remote buttons are optional, one-time and bound to the owner and pending
+request. Review unsupported decisions locally. Stop the bridge immediately
+if access is in doubt. Revoke Discord access, rotate the token and review
+both clients for unexpected actions. See the [pairing guide](plugins/codex-discord/skills/discord/references/bridge.md).
 
-- the affected plugin version;
-- the Codex surface and version;
-- a minimal synthetic reproduction;
-- the security impact;
-- whether a webhook or local routing file may have been exposed.
-
-## Credential response
-
-A Discord webhook URL is a credential. If it appears in a prompt, transcript,
-log, screenshot, issue, commit, or other shared location:
-
-1. delete or rotate the webhook in Discord;
-2. replace the locally stored value;
-3. inspect Git history and artifacts for additional exposure;
-4. do not rely on deleting the visible message as revocation.
-
-The numeric Discord user ID is not an authentication secret, but this project
-does not include real user-specific identifiers in source or fixtures.
-
-## Security boundaries
-
-The released plugin is one-way. It sends bounded notifications to Discord and
-does not read Discord messages, approve tools, or control Codex. Any future
-two-way design requires separate authentication, authorization, replay
-prevention, auditing, and prompt-injection defenses.
-
-Local configuration is stored under the plugin's private `PLUGIN_DATA`
-directory with owner-only permissions. Environment variables can override it
-for managed deployments. Delivery remains best effort and is not an
-exactly-once protocol.
+Report suspected vulnerabilities privately to spielman@spielsoft.com.
+Use a synthetic reproduction. Never include live identifiers, credentials,
+chat logs or screenshots containing private data.

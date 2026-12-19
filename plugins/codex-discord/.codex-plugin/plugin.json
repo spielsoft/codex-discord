@@ -1,7 +1,7 @@
 {
   "name": "codex-discord",
-  "version": "0.4.0",
-  "description": "Send messages and one-way Codex lifecycle notifications to a Discord text or forum channel.",
+  "version": "0.6.0",
+  "description": "Connect one live Codex conversation to a private Discord text channel.",
   "author": {
     "name": "SpielSoft",
     "email": "spielman@spielsoft.com",
@@ -14,18 +14,15 @@
     "codex",
     "discord",
     "text-channel",
-    "forum",
-    "hooks",
-    "notifications",
+    "bot",
     "messaging",
-    "automation"
+    "approvals"
   ],
   "skills": "./skills/",
-  "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Codex Discord",
-    "shortDescription": "Send messages and Codex updates to Discord.",
-    "longDescription": "Connect a Discord text or forum channel in a private guided window, send messages through a direct agent tool, and optionally enable automatic completion or attention updates.",
+    "shortDescription": "Chat with a Codex agent from Discord.",
+    "longDescription": "Pair one private text channel with a running Codex thread on a shared app server. Mirror messages and final replies, see permission prompts, and optionally decide eligible commands once.",
     "developerName": "SpielSoft",
     "category": "Communication",
     "capabilities": [
@@ -33,9 +30,8 @@
       "Write"
     ],
     "defaultPrompt": [
-      "Connect Discord.",
-      "Check my Discord connection.",
-      "Send a message to Discord."
+      "Set up a two-way Discord channel for this agent.",
+      "Check whether this conversation can connect to Discord."
     ],
     "brandColor": "#5865F2",
     "websiteURL": "https://github.com/SpielSoft/codex-discord"

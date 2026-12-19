@@ -4,6 +4,5 @@ __pycache__/
 .venv/
 .coverage
 htmlcov/
-.codex/lifecycle-spike/
-.codex/hooks.json
+.codex/
 .agents/skills/

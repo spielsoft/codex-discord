@@ -1,4 +1,4 @@
 interface:
   display_name: "Discord"
-  short_description: "Connect Discord and route message workflows"
-  default_prompt: "Use $discord to connect my Discord destination and verify it is ready."
+  short_description: "Connect one live Codex chat to a private Discord channel"
+  default_prompt: "Use $discord to check this agent’s session and set up a private two-way channel."
