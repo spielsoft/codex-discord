@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codex-discord"
-version = "0.10.1"
+version = "0.10.2"
 description = "Codex Discord bridge and optional Desktop launcher"
 requires-python = ">=3.11"
 dynamic = ["dependencies"]

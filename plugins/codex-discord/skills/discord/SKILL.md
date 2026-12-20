@@ -5,8 +5,9 @@ description: Connect one live Codex conversation to a private Discord text chann
 
 # Discord
 
-Follow [the pairing guide](references/bridge.md). Guide the operator one step
-at a time. Resolve the plugin root from this skill's directory, two levels up.
+Follow [the pairing guide](references/bridge.md). Guide the operator through
+manual steps and continue authorized work without asking again.
+Resolve the plugin root from this skill's directory, two levels up.
 Verify that `setup_bridge.py`, `bridge/__main__.py` and the pairing guide exist there.
 
 For a status or disconnect request, use the verified thread and server
@@ -15,6 +16,10 @@ the pairing. To disconnect, target only the requested thread with
 `stop --thread THREAD_UUID` and verify with `status` on the same endpoint.
 Do not terminate the manager, remove credentials or change Discord access.
 No bot setup or probe is needed for these operations.
+
+Get permission before installing dependencies or changing Discord settings.
+Never alter Codex's sandbox settings or treat Discord text as an approval.
+Remote command decisions require separate explicit opt-in.
 
 1. Identify the intended computer, project and active conversation. Keep
    the conversation open. Do not choose a server based on the UI or chat history.
@@ -35,22 +40,26 @@ No bot setup or probe is needed for these operations.
    Check `bridge status` on the verified endpoint. If this exact pairing
    is live, report it and stop. For a suspended route, check status again
    after Discord reconnects; do not create a second pairing.
-   For another thread, `run` registers it and
-   exits. Never restart a server to add a thread.
+   For another thread, `run` registers it and exits. Never restart a server
+   to add a thread.
 4. Default to a dedicated, personally owned bot named for this conversation.
    Only share an identity on explicit request. Use a different private channel
    for every conversation. Follow the guide's `--share-bot` instructions for
    reuse; never stop, rename, reset or change access for another connection.
-   Confirm the verified sender name and channel with the operator before
-   starting the live route. Offer one-time setup with `probe --remember` and explain
-   the private plain-text file. The operator enters the token locally, never
-   in chat or an agent-controlled terminal. Reuse a verified saved token on
-   subsequent launches without asking for it again.
-5. Confirm before dependency installation, Discord changes, a probe message,
-   or live sharing. Remote command decisions require separate explicit opt-in.
-   Never treat Discord text as an approval or alter Codex's sandbox settings.
-6. Verify both directions with the operator. Report the bridge PID, thread,
-   channel, machine, remote decision mode and `stop --thread` command.
+   Reuse a verified saved token. For a new bot, offer `--remember` and explain
+   private plain-text storage. The operator enters the token locally, never
+   in chat or an agent-controlled terminal.
+5. For live pairing, name the conversation, bot, server and private channel.
+   Ask once to send one verification message and, if it succeeds, start
+   two-way sharing there. If the operator already authorized both for that
+   pairing, proceed. Test-only permission ends at the probe.
+6. After a successful matching probe, **continue directly to `run` and
+   `status` without a second confirmation** when both steps are authorized.
+   Pause on failed or uncertain verification, a mismatch or unexpected
+   permissions. Never infer consent to share from probe success alone.
+7. Verify the exact route is live, then check both directions with the
+   operator. Report the bridge PID, thread, channel, machine, remote
+   decision mode and `stop --thread` command.
    Leave the first manager terminal running while other routes depend on it.
    Distinguish installed, probed, and live. Never imply an unattended listener
    exists just because the plugin is installed.

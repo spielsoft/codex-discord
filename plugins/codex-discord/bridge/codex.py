@@ -11,7 +11,7 @@ from pathlib import Path
 
 from websockets.asyncio.client import connect
 
-CLIENT_VERSION = "0.10.1"
+CLIENT_VERSION = "0.10.2"
 
 
 class BridgeError(Exception):

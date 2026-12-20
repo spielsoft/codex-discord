@@ -81,9 +81,9 @@ is required. Start with a check in the intended conversation:
 BRIDGE check
 ```
 
-Ask before changing permissions, sending a verification message or starting
-live sharing. Replace `PROJECT_PATH` with the intended absolute project
-directory. In all subsequent commands, replace `ENDPOINT` with the exact
+Ask before changing permissions. For probe and sharing consent, follow
+[section 5](#5-enter-the-token-privately). Replace `PROJECT_PATH` with the
+intended absolute project directory. Replace `ENDPOINT` with the exact
 option reported by `check`: either `--port PORT` or `--unix-socket "ABSOLUTE_PATH"`.
 Keep that option even when issuing commands from a different terminal.
 
@@ -235,6 +235,14 @@ Message Content Intent, then skip the invitation and go to channel permissions.
 
 ## 5. Enter the token privately
 
+**Agree on the scope before probing.** Identify the conversation, bot,
+Discord server and channel. For live pairing, ask once for permission to
+send one visible verification message and start two-way sharing with that
+private channel if verification succeeds. Explain that new local messages,
+final replies and permission prompts will appear there. Decisions stay
+local unless separately authorized. Honor existing consent for that exact
+pairing. For a test only, get permission for just the verification message.
+
 For a remembered bot on this account, skip token setup. Probe the **new**
 channel with the same bot ID and without `--remember`. Append `--share-bot`
 when sharing. If the token is missing, have the operator retrieve it from
@@ -246,22 +254,33 @@ is needed. It invalidates the previous one. Keep the token in your password
 manager. [Discord's bot setup](https://docs.discord.com/developers/quick-start/getting-started)
 explains why you can't display it again later.
 
-**Ask once:** “Remember this bot on this computer? This stores a plain-text
-copy under your user account so you won't have to enter it again.” Explain
-the single visible verification message and get permission. Then prepare
-this command with real paths and numeric IDs for the operator to run in an
-interactive local terminal. The operator pastes the token only at the hidden
+For a new token, offer to remember it as a plain-text file under the
+operator's account. Use `--remember` only if they agree. This storage
+choice does not authorize sharing. Prepare the command with real paths
+and numeric IDs for the operator to run in an interactive local terminal.
+The operator pastes the token only at the hidden
 prompt. Never request it in chat, include it in a command or inspect the file.
 
 ```sh
 BRIDGE probe ENDPOINT --remember --project "PROJECT_PATH" --bot BOT_ID --guild SERVER_ID --channel CHANNEL_ID
 ```
 
-The probe checks the bot and channel, sends one labeled message and confirms
-its Gateway receipt. It does not attach Codex. It can test a public channel;
-live sharing requires a private one. Confirm the displayed sender name,
-bot ID and channel. Review warnings about other visible channels and servers.
-Other intentionally paired channels are expected for a shared bot.
+The probe returns a message ID after the Gateway confirms receipt. It
+does not attach Codex. Check the sender, bot ID and channel against the
+agreed pairing. If the operator ran the command, ask only for the
+nonsecret result if needed, not another approval.
+Review access warnings; other intentionally paired channels are expected
+for a shared bot.
+
+- **Live pairing authorized:** if verification succeeds and the pairing
+  matches, proceed immediately to [section 6](#6-share-a-session), then
+  check `status`. Do not ask again or send another probe.
+- **Probe only:** report the message ID and that the probe did not start
+  sharing. A public channel can be tested but cannot be used for live sharing.
+- **Unconfirmed result, changed target or unexpected access:** pause and
+  explain what needs resolving. Never switch channels or retry blindly.
+
+### Token storage and rotation
 
 - Only a successful probe with `--remember` saves a new token. The file is
   `.codex-discord-bridge/bot-BOT_ID.key` under the operator's home. Existing
@@ -274,8 +293,8 @@ Other intentionally paired channels are expected for a shared bot.
 - For an existing single-line UTF-8 file (with or without a BOM) on a private disk, supply
   `--token-file "ABSOLUTE_PATH"` to both commands instead of `--remember`.
   Keep it outside the checkout and project. For memory-only use with no
-  stored token, omit both flags; skip the optional probe to enter it only
-  once per live launch.
+  stored token, omit both flags. Skip the probe only if the operator
+  explicitly requested a direct live launch without a test message.
 - To rotate, stop sharing, generate the replacement in Discord, update your
   password manager and move the exact old bot file out of the way before
   repeating the verified setup.
@@ -311,7 +330,8 @@ to change it, pass the same `--port PORT` to `serve`, `local` and `check`.
    add `--thread THREAD_UUID`. Close any independent writer first. For a new
    chat send a first message locally, then use `/status` to find the session ID.
    Return to section 2 to check the endpoint before configuring Discord.
-3. Start sharing only after verifying the active chat and working directory:
+3. For authorized live sharing, verify the active chat and working directory
+   still match the agreed pairing, then start the route:
 
 ```sh
 BRIDGE run ENDPOINT --project "PROJECT_PATH" --thread THREAD_UUID --bot BOT_ID --guild SERVER_ID --channel CHANNEL_ID --user OWNER_ID
