@@ -88,7 +88,8 @@ receipts live separately in `~/.codex-discord-bridge`.
 
 Choose a read-only or workspace-write conversation with approvals enabled
 and sandbox network access disabled. Keep the bridge installation, state
-and socket directory outside writable roots. See [Security](SECURITY.md)
+and socket directory outside writable roots. On macOS the bridge recognizes
+Codex's protected socket directory under `/private/tmp`. See [Security](SECURITY.md)
 before sharing. The bridge itself needs network access to reach Discord.
 
 Open the conversation you want to share and ask:

@@ -21,7 +21,9 @@ in `thread/loaded/list`; a saved conversation ID alone is insufficient.
 it checks the thread ID and project directory, subscribes using `thread/resume`
 and verifies a read-only or workspace-write sandbox with approvals enabled,
 network access off and no writable roots overlapping private bridge storage
-or the socket directory. The Codex reader checks reported settings changes
+or the socket directory. On macOS the check resolves Codex's socket link
+and accounts for the [protected daemon directory](../SECURITY.md#local-trust-boundary)
+within `/tmp`. The Codex reader checks reported settings changes
 even when Discord delivery is paused.
 It identifies any active turn without replaying prior messages. A different
 project or an incompatible settings update stops sharing.

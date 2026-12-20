@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock
 import psutil
 from bridge.codex import BridgeError, Codex, connected
 from bridge.discord_io import Binding, Gateway
-from bridge.discovery import listener
+from bridge.discovery import listener, private_socket
 from bridge.runtime import pump, run_route
 from bridge.session import Route, Session
 from bridge.storage import store
@@ -155,10 +155,13 @@ class ServerFixture(unittest.IsolatedAsyncioTestCase):
             if "id" in event:
                 return event
 
-    async def shared_turn_and_approval(self):
+    async def shared_turn_and_approval(self, sandbox="read-only"):
         async with asyncio.timeout(28):
             info = await self.local.call(
-                "thread/start", cwd=str(self.project), approvalPolicy="on-request"
+                "thread/start",
+                cwd=str(self.project),
+                approvalPolicy="on-request",
+                sandbox=sandbox,
             )
             tid = info["thread"]["id"]
             await self.local.call(
@@ -790,7 +793,13 @@ desktop.runtime()
             self.assertNotIn(self.token, server.cmdline())
         else:
             self.assertTrue(self.endpoint.startswith("unix:///"))
-        await self.shared_turn_and_approval()
+            # Match discovery: the advertised path may be a symlink to Codex's
+            # protected socket, not the actual path passed to the bridge.
+            self.endpoint = "unix://" + str(private_socket(Path(self.endpoint[7:])))
+        mode = (
+            "workspace-write" if not tcp and sys.platform == "darwin" else "read-only"
+        )
+        await self.shared_turn_and_approval(mode)
 
     @unittest.skipIf(os.name == "nt", "Unix socket only")
     async def test_desktop_unix(self):

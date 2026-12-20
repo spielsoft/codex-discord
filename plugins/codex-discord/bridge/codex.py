@@ -4,12 +4,14 @@ import asyncio
 import json
 import os
 import re
+import stat
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from websockets.asyncio.client import connect
 
-CLIENT_VERSION = "0.10.0"
+CLIENT_VERSION = "0.10.1"
 
 
 class BridgeError(Exception):
@@ -20,7 +22,29 @@ class InputRejected(BridgeError):
     """The server rejected this input before accepting it for a turn."""
 
 
-def verify_settings(settings, project, socket_dir=None):
+def _macos_daemon_socket(path, tmp):
+    # Codex's Seatbelt policy denies access to this exact per-user subtree
+    # after granting /tmp. Never infer that protection from a name alone.
+    if sys.platform != "darwin" or not re.fullmatch(r"[0-9a-f]{64}", path.name):
+        return False
+    uid = os.geteuid()
+    if path.parent != tmp / f"codex-daemon-{uid}":
+        return False
+    try:
+        directory = path.parent.lstat()
+        node = path.lstat()
+    except OSError:
+        return False
+    return (
+        directory.st_uid == node.st_uid == uid
+        and stat.S_ISDIR(directory.st_mode)
+        and stat.S_IMODE(directory.st_mode) == 0o700
+        and stat.S_ISSOCK(node.st_mode)
+        and stat.S_IMODE(node.st_mode) == 0o600
+    )
+
+
+def verify_settings(settings, project, socket_path=None):
     policy = settings.get("sandboxPolicy") or settings.get("sandbox") or {}
     if Path(settings["cwd"]).resolve() != project.resolve():
         raise BridgeError(
@@ -38,19 +62,24 @@ def verify_settings(settings, project, socket_dir=None):
             Path.home() / ".codex-discord",
             Path.home() / ".codex-discord-bridge",
         ]
-        if socket_dir is not None:
-            protected.append(socket_dir)
         protected = [path.resolve() for path in protected]
+        tmp = Path("/tmp").resolve() if os.name != "nt" else None
+        socket_dir = socket_path.parent.resolve() if socket_path else None
         roots = [project, *(Path(root) for root in policy.get("writableRoots", []))]
-        if os.name != "nt" and not policy.get("excludeSlashTmp"):
-            roots.append(Path("/tmp"))
+        if tmp and not policy.get("excludeSlashTmp"):
+            roots.append(tmp)
         if os.environ.get("TMPDIR") and not policy.get("excludeTmpdirEnvVar"):
             roots.append(Path(os.environ["TMPDIR"]))
         for root in roots:
             resolved = root.resolve()
+            paths = protected
+            if socket_dir and not (
+                resolved == tmp and _macos_daemon_socket(socket_path, tmp)
+            ):
+                paths = [*protected, socket_dir]
             if not root.is_absolute() or any(
                 path.is_relative_to(resolved) or resolved.is_relative_to(path)
-                for path in protected
+                for path in paths
             ):
                 raise BridgeError(
                     "Sandbox writes overlap private bridge storage or the socket directory."
@@ -82,9 +111,9 @@ def socket(endpoint, bearer):
 
 
 class Codex:
-    def __init__(self, ws, socket_dir=None):
+    def __init__(self, ws, socket_path=None):
         self.ws = ws
-        self.socket_dir = socket_dir
+        self.socket_path = socket_path
         self.scope = None
         self.sequence = 0
         self.pending = {}
@@ -102,7 +131,7 @@ class Codex:
                         params = packet["params"]
                         if params["threadId"] == thread:
                             verify_settings(
-                                params["threadSettings"], project, self.socket_dir
+                                params["threadSettings"], project, self.socket_path
                             )
                             continue
                     if "id" in packet or method in (
@@ -202,7 +231,7 @@ class Codex:
         )
         info = result["thread"]
         verify(info)
-        verify_settings(result, project, self.socket_dir)
+        verify_settings(result, project, self.socket_path)
         # Ignore historical turns. Pending server requests are replayed separately.
         turns = (result.get("initialTurnsPage") or {}).get(
             "data", info.get("turns", [])
@@ -226,7 +255,7 @@ class Codex:
 async def connected(endpoint, bearer=None):
     async with socket(endpoint, bearer) as ws:
         client = Codex(
-            ws, Path(endpoint[7:]).parent if endpoint.startswith("unix://") else None
+            ws, Path(endpoint[7:]) if endpoint.startswith("unix://") else None
         )
         reader = asyncio.create_task(client.read())
         try:

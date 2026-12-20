@@ -1,6 +1,6 @@
 {
   "name": "codex-discord",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Pair live Codex conversations with private Discord channels using one bridge per app server.",
   "author": {
     "name": "SpielSoft",

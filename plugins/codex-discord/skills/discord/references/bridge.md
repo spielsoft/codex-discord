@@ -286,6 +286,10 @@ Use a read-only or workspace-write sandbox with approvals enabled and network
 access disabled. Run the bridge outside that sandbox, on the same trusted
 computer. The project and other writable roots must not overlap
 `~/.codex-discord`, `~/.codex-discord-bridge` or the socket directory.
+On macOS, Codex can resolve the launcher's link to a protected socket in
+`/private/tmp/codex-daemon-UID/`. A general `/tmp` grant alone does not
+make that socket writable. Use the verified endpoint as reported. Do not
+move the socket, change its permissions or substitute a different server.
 If the sandbox blocks a local check, use a narrowly approved check or
 the operator's terminal. Do not enable networking for the conversation.
 

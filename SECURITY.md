@@ -39,6 +39,14 @@ or commands you approve to run outside the sandbox. Stop sharing before
 changing permissions. Never grant the agent unrestricted access to the
 server or its keys to make pairing work.
 
+On macOS, Codex puts the actual socket in its [reserved per-user directory](https://github.com/openai/codex/blob/main/codex-rs/uds/src/daemon_directory.rs)
+under `/private/tmp`. Its [sandbox rules](https://github.com/openai/codex/blob/main/codex-rs/sandboxing/src/seatbelt_daemon.rs)
+deny reads, writes and Unix socket connections there even when `/tmp` is
+writable. The bridge recognizes this exclusion only for the general `/tmp`
+grant, a current-user directory (0700) and a current-user socket (0600)
+with Codex's expected name. An explicit writable root inside that directory
+still blocks pairing. Ordinary temporary sockets get no exception.
+
 ## Credentials and endpoints
 
 The bridge stores per-user state in `.codex-discord-bridge` under the home
@@ -67,7 +75,8 @@ share the directory between computers or unrelated operating-system users.
 The optional Desktop launcher changes the transport for the whole server,
 not just the paired chat. Any client with access to that endpoint can act
 as a Codex client independently of the bot's channel restrictions. macOS
-uses a temporary socket directory inside `~/.codex-discord-bridge`. Windows uses a
+advertises a temporary socket path inside `~/.codex-discord-bridge` that
+Codex can link to the reserved directory above. Windows uses a
 random authenticated loopback port and a temporary key in the user state
 directory. The relay checks that its child or a descendant owns the listener
 before sending the key. Protect that directory's inherited permissions. Never forward

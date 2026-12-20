@@ -1,11 +1,13 @@
 import contextlib
 import io
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -260,6 +262,64 @@ with reserve(root, 1, 3, "b", share_bot=True):
             self.assertNotIn("dummy-bearer", proc.call_args.args[0])
             self.assertEqual(proc.call_args.kwargs["env"][LOCAL_ENV], "dummy-bearer")
             self.assertEqual(proc.call_args.kwargs["cwd"], self.state.resolve())
+
+    @unittest.skipIf(os.name == "nt", "Unix socket metadata")
+    def test_only_protected_macos_socket_is_excluded_from_tmp_grant(self):
+        tmp = Path("/tmp").resolve()
+        uid = os.geteuid()
+        folder = tmp / f"codex-daemon-{uid}"
+        path = folder / ("a" * 64)
+        policy = {"type": "workspaceWrite", "writableRoots": [str(tmp)]}
+        settings = {
+            "cwd": str(self.state),
+            "approvalPolicy": "on-request",
+            "sandbox": policy,
+        }
+        parent = SimpleNamespace(st_uid=uid, st_mode=stat.S_IFDIR | 0o700)
+        node = SimpleNamespace(st_uid=uid, st_mode=stat.S_IFSOCK | 0o600)
+        with (
+            patch.object(sys, "platform", "darwin"),
+            patch.object(
+                Path,
+                "lstat",
+                autospec=True,
+                side_effect=lambda p: parent if p == folder else node,
+            ),
+        ):
+            verify_settings(settings, self.state, path)
+            for other in (
+                tmp / "ordinary" / path.name,
+                tmp / f"codex-daemon-{uid + 1}" / path.name,
+                folder / "not-a-daemon",
+                folder / "child" / path.name,
+            ):
+                with self.subTest(other=other), self.assertRaises(BridgeError):
+                    verify_settings(settings, self.state, other)
+            for target, attr, value in (
+                (sys, "platform", "linux"),
+                (parent, "st_uid", uid + 1),
+                (node, "st_uid", uid + 1),
+                (parent, "st_mode", stat.S_IFDIR | 0o755),
+                (node, "st_mode", stat.S_IFSOCK | 0o660),
+                (node, "st_mode", stat.S_IFREG | 0o600),
+                (parent, "st_mode", stat.S_IFLNK | 0o700),
+            ):
+                with (
+                    self.subTest(attr=attr, value=value),
+                    patch.object(target, attr, value),
+                    self.assertRaises(BridgeError),
+                ):
+                    verify_settings(settings, self.state, path)
+            for extra in (
+                folder,
+                Path.home() / ".codex-discord-bridge",
+                Path.home() / ".codex-discord",
+            ):
+                with (
+                    patch.dict(policy, writableRoots=[str(tmp), str(extra)]),
+                    self.assertRaises(BridgeError),
+                ):
+                    verify_settings(settings, self.state, path)
 
     def test_session_scope(self):
         allowed = {
