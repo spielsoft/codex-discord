@@ -4,5 +4,7 @@ __pycache__/
 .venv/
 .coverage
 htmlcov/
+plugins/codex-discord/build/
+plugins/codex-discord/*.egg-info/
 .codex/
 .agents/skills/

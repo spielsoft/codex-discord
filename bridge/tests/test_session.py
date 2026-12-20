@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -6,8 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock
 
-from bridge.codex import BridgeError, socket
-from bridge.discord_io import Card, Gateway
+from bridge.codex import BridgeError, Codex, socket
+from bridge.discord_io import Binding, Card, DiscordDisconnected, Gateway
 from bridge.runtime import pump
 from bridge.session import COMMAND, Route, Session, claim, prompt
 from websockets.datastructures import Headers
@@ -37,7 +38,9 @@ class Routing(unittest.IsolatedAsyncioTestCase):
         self.server.call.return_value = {"turn": {"id": "turn"}}
         self.out = AsyncMock()
         self.route = Route(1, 2, 3, "only", Path.cwd(), True)
-        self.session = Session(self.route, self.server, self.out, self.db)
+        self.session = Session(
+            self.route, self.server, self.out, self.db, asyncio.Event()
+        )
         self.request = {
             "id": 0,
             "method": COMMAND,
@@ -80,12 +83,22 @@ class Routing(unittest.IsolatedAsyncioTestCase):
             input=[{"type": "text", "text": "what is happening?"}],
         )
 
+    async def test_old_message_never_starts_a_turn(self):
+        old = message(created_at=Obj(timestamp=lambda: 1))
+        await self.session.submit(old)
+        await self.session.submit(old)
+        self.server.call.assert_not_called()
+        self.out.say.assert_awaited_once()
+        self.assertIn("late", self.out.say.await_args.args[0])
+
     async def test_two_gateways_same_bot_filter_messages_and_approval_buttons(self):
         # Discord can deliver both channels' events to both connections.
         sessions = []
         for channel, thread in [(2, "only"), (4, "other")]:
-            bot = Gateway(9, 1, channel)
-            self.addAsyncCleanup(bot.close)
+            client = Gateway(9, state=Path.cwd())
+            await client.on_ready()
+            self.addAsyncCleanup(client.close)
+            bot = client.channels[channel] = Binding(client, 1, channel)
             bot.route = Route(1, channel, 3, thread, Path.cwd(), True)
             bot.inbox = asyncio.Queue()
             bot.target = Obj(
@@ -96,7 +109,9 @@ class Routing(unittest.IsolatedAsyncioTestCase):
             sessions.append(Session(bot.route, server, bot, self.db, bot.failed))
         for session in sessions:
             for channel in (4, 2):
-                await session.output.on_message(message(channel=channel, id=channel))
+                await session.output.gateway.on_message(
+                    message(channel=channel, id=channel)
+                )
             self.assertEqual(session.output.inbox.qsize(), 1)
             await session.submit(session.output.inbox.get_nowait())
             session.server.call.assert_awaited_once()
@@ -171,6 +186,7 @@ class Routing(unittest.IsolatedAsyncioTestCase):
         self.out.say.assert_awaited_once_with("**Local user**\nhi")
         await put("f", text="final", phase="final_answer")
         await put("g", text="hidden", phase="commentary")
+        await put("h", text="draft", phase="partial_answer")
         done = {
             "method": "turn/completed",
             "params": {
@@ -213,7 +229,6 @@ class Routing(unittest.IsolatedAsyncioTestCase):
 
     async def test_revoke_before_first_discord_edit(self):
         self.session.active = "turn"
-        self.session.failed = asyncio.Event()
         first = Obj(sent=False, close=AsyncMock())
         second = Obj(sent=False, close=AsyncMock())
         self.out.card.side_effect = [first, second]
@@ -303,32 +318,100 @@ class Routing(unittest.IsolatedAsyncioTestCase):
         self.server.call.assert_awaited_once()
         self.out.say.assert_awaited_once()
 
+    async def test_discord_failure_cannot_hide_uncertain_submission(self):
+        self.server.call.side_effect = TimeoutError
+        self.out.say.side_effect = DiscordDisconnected("Notification failed")
+        with self.assertRaises(TimeoutError):
+            await self.session.submit(message())
+        self.server.call.assert_awaited_once()
+
+    async def test_input_rejection_is_not_an_ambiguous_failure(self):
+        async def reject(data):
+            request = json.loads(data)
+            error = {"code": code, "message": "private server detail"}
+            client.pending[request["id"]].set_result({"error": error})
+
+        client = self.session.server = Codex(Obj(send=reject))
+        for code, active, message_id in ((-32600, "turn", 56), (-32602, None, 57)):
+            self.session.active = active
+            msg = message(id=message_id)
+            await self.session.submit(msg)
+            await self.session.submit(msg)
+            self.assertEqual(self.session.active, active)
+            text = self.out.say.await_args.args[0]
+            self.assertIn("not submitted", text)
+            self.assertNotIn("private server detail", text)
+        self.assertEqual(client.sequence, 2)
+        code = -32603
+        with self.assertRaises(BridgeError):
+            await self.session.submit(message())
+        self.assertIn("unconfirmed", self.out.say.await_args.args[0])
+
+    async def test_settings_changes_stop_only_the_affected_route(self):
+        settings = {
+            "cwd": str(self.route.project),
+            "approvalPolicy": "on-request",
+            "sandboxPolicy": {"type": "readOnly"},
+        }
+
+        async def update(thread, **changes):
+            await self.session.event(
+                {
+                    "method": "thread/settings/updated",
+                    "params": {
+                        "threadId": thread,
+                        "threadSettings": settings | changes,
+                    },
+                }
+            )
+
+        await update("other", approvalPolicy="never")
+        await update("only")
+        with self.assertRaisesRegex(BridgeError, "network"):
+            await update(
+                "only", sandboxPolicy={"type": "readOnly", "networkAccess": True}
+            )
+        with self.assertRaisesRegex(BridgeError, "sandboxed"):
+            await update("only", approvalPolicy="never")
+        with self.assertRaisesRegex(BridgeError, "sandboxed"):
+            await update("only", sandboxPolicy={"type": "dangerFullAccess"})
+        with self.assertRaisesRegex(BridgeError, "project changed"):
+            await update("only", cwd=str(self.route.project.parent))
+
     async def test_gateway_split_and_filter(self):
         target = Obj(send=AsyncMock())
-        fake = Obj(target=target, failed=asyncio.Event())
-        await Gateway.say(fake, "a" * 1800)
+        fake = Obj(
+            target=target, failed=asyncio.Event(), gateway=Obj(ready=asyncio.Event())
+        )
+        fake.gateway.ready.set()
+        await Binding.say(fake, "a" * 1800)
         target.send.assert_awaited_once()
-        await Gateway.say(fake, "🌞" * 1800)
+        await Binding.say(fake, "🌞" * 1800)
         self.assertEqual(target.send.await_count, 3)
-        await Gateway.say(fake, "password=oops")
+        await Binding.say(fake, "password=oops")
         self.assertNotIn("oops", target.send.await_args.args[0])
 
     async def test_revoke_drops_queue_and_stops_multipart_delivery(self):
-        failed = self.session.failed = asyncio.Event()
+        failed = self.session.failed
         self.server.events = asyncio.Queue()
         self.server.events.put_nowait(message())
         failed.set()
         with self.assertRaises(BridgeError):
             await pump(self.session)
         self.server.call.assert_not_awaited()
-        fake = Obj(target=Obj(send=AsyncMock()), failed=failed)
+        fake = Obj(
+            target=Obj(send=AsyncMock()),
+            failed=failed,
+            gateway=Obj(ready=asyncio.Event()),
+        )
+        fake.gateway.ready.set()
         with self.assertRaises(BridgeError):
-            await Gateway.card(fake, "request", None, None)
+            await Binding.card(fake, "request", None, None)
         fake.target.send.assert_not_awaited()
         failed.clear()
         fake.target.send.side_effect = lambda *args, **kwargs: failed.set()
         with self.assertRaises(BridgeError):
-            await Gateway.say(fake, "a" * 3000)
+            await Binding.say(fake, "a" * 3000)
         self.assertEqual(fake.target.send.await_count, 1)
 
     def test_receipt_survives_restart(self):

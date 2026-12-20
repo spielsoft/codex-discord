@@ -2,18 +2,25 @@
 
 import asyncio
 import json
+import os
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from websockets.asyncio.client import connect
 
+CLIENT_VERSION = "0.10.0"
+
 
 class BridgeError(Exception):
     """Safe to display. Do not put raw server messages or paths in these errors."""
 
 
-def verify_settings(settings, project):
+class InputRejected(BridgeError):
+    """The server rejected this input before accepting it for a turn."""
+
+
+def verify_settings(settings, project, socket_dir=None):
     policy = settings.get("sandboxPolicy") or settings.get("sandbox") or {}
     if Path(settings["cwd"]).resolve() != project.resolve():
         raise BridgeError(
@@ -24,6 +31,30 @@ def verify_settings(settings, project):
         "workspaceWrite",
     ):
         raise BridgeError("Use a sandboxed session with approvals enabled.")
+    if policy.get("networkAccess", False) is not False:
+        raise BridgeError("Use a sandbox with network access disabled.")
+    if policy["type"] == "workspaceWrite":
+        protected = [
+            Path.home() / ".codex-discord",
+            Path.home() / ".codex-discord-bridge",
+        ]
+        if socket_dir is not None:
+            protected.append(socket_dir)
+        protected = [path.resolve() for path in protected]
+        roots = [project, *(Path(root) for root in policy.get("writableRoots", []))]
+        if os.name != "nt" and not policy.get("excludeSlashTmp"):
+            roots.append(Path("/tmp"))
+        if os.environ.get("TMPDIR") and not policy.get("excludeTmpdirEnvVar"):
+            roots.append(Path(os.environ["TMPDIR"]))
+        for root in roots:
+            resolved = root.resolve()
+            if not root.is_absolute() or any(
+                path.is_relative_to(resolved) or resolved.is_relative_to(path)
+                for path in protected
+            ):
+                raise BridgeError(
+                    "Sandbox writes overlap private bridge storage or the socket directory."
+                )
 
 
 def socket(endpoint, bearer):
@@ -51,8 +82,10 @@ def socket(endpoint, bearer):
 
 
 class Codex:
-    def __init__(self, ws):
+    def __init__(self, ws, socket_dir=None):
         self.ws = ws
+        self.socket_dir = socket_dir
+        self.scope = None
         self.sequence = 0
         self.pending = {}
         self.events = asyncio.Queue(maxsize=256)
@@ -63,6 +96,15 @@ class Codex:
                 packet = json.loads(data)
                 if "method" in packet:
                     method = packet["method"]
+                    # Do not let Discord's paused queue delay a safety stop.
+                    if method == "thread/settings/updated" and self.scope:
+                        thread, project = self.scope
+                        params = packet["params"]
+                        if params["threadId"] == thread:
+                            verify_settings(
+                                params["threadSettings"], project, self.socket_dir
+                            )
+                            continue
                     if "id" in packet or method in (
                         "item/completed",
                         "turn/started",
@@ -98,7 +140,17 @@ class Codex:
         finally:
             del self.pending[key]
         if "error" in packet:
-            if method == "thread/resume" and "no rollout found" in packet["error"].get(
+            error = packet["error"]
+            # Invalid request/params include a stale expectedTurnId. An internal
+            # error, disconnect or timeout does not establish non-delivery.
+            if method in ("turn/start", "turn/steer") and error.get("code") in (
+                -32600,
+                -32602,
+            ):
+                raise InputRejected(
+                    "Message not submitted. Check the current turn, then resend."
+                )
+            if method == "thread/resume" and "no rollout found" in error.get(
                 "message", ""
             ):
                 raise BridgeError(
@@ -110,22 +162,28 @@ class Codex:
     async def initialize(self):
         await self.call(
             "initialize",
-            clientInfo={"name": "codex_discord_bridge", "version": "0.6.0"},
+            clientInfo={"name": "codex_discord_bridge", "version": CLIENT_VERSION},
             capabilities={"experimentalApi": True, "requiredHumanApproval": True},
         )
         await self.ws.send(json.dumps({"method": "initialized"}))
 
-    async def attach(self, thread, project):
+    async def require_loaded(self, thread):
+        """Check only in-memory thread IDs; never load, read or resume a chat."""
         cursor = None
         while True:
             page = await self.call("thread/loaded/list", cursor=cursor)
             if thread in page["data"]:
-                break
+                return
             cursor = page.get("nextCursor")
             if not cursor:
                 raise BridgeError(
-                    "Thread not loaded. Attach the local CLI to this server first."
+                    "Thread not loaded on this Codex server. Check the endpoint. "
+                    "A saved chat or a successful queue command is not a live connection."
                 )
+
+    async def attach(self, thread, project):
+        await self.require_loaded(thread)
+        self.scope = (thread, project)
 
         def verify(info):
             if info["id"] != thread or Path(info["cwd"]).resolve() != project.resolve():
@@ -144,7 +202,7 @@ class Codex:
         )
         info = result["thread"]
         verify(info)
-        verify_settings(result, project)
+        verify_settings(result, project, self.socket_dir)
         # Ignore historical turns. Pending server requests are replayed separately.
         turns = (result.get("initialTurnsPage") or {}).get(
             "data", info.get("turns", [])
@@ -167,7 +225,9 @@ class Codex:
 @asynccontextmanager
 async def connected(endpoint, bearer=None):
     async with socket(endpoint, bearer) as ws:
-        client = Codex(ws)
+        client = Codex(
+            ws, Path(endpoint[7:]).parent if endpoint.startswith("unix://") else None
+        )
         reader = asyncio.create_task(client.read())
         try:
             await client.initialize()

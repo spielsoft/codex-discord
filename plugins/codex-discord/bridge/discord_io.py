@@ -1,9 +1,10 @@
-"""Discord gateway and message-bound controls for a single channel."""
+"""Discord gateway and message-bound controls for one bot and its private channels."""
 
 import asyncio
 import logging
 import time
 
+import aiohttp
 import discord
 from websockets.exceptions import WebSocketException
 
@@ -12,6 +13,33 @@ from .session import SECRET
 from .storage import identify_delay
 
 log = logging.getLogger(__name__)
+# Keep useful warnings (e.g. interaction endpoint conflicts) for this text-only bot.
+logging.getLogger("discord.client").addFilter(
+    lambda record: "voice will NOT be supported" not in record.getMessage()
+)
+
+
+class DiscordDisconnected(BridgeError):
+    """Reverify the route, never replay the failed operation."""
+
+
+async def rest(request, binding=None):
+    try:
+        return await request
+    except (aiohttp.ClientError, OSError, discord.HTTPException, RuntimeError) as exc:
+        if isinstance(exc, RuntimeError) and str(exc) != "Session is closed":
+            raise
+        if isinstance(exc, discord.HTTPException) and exc.status < 500:
+            raise
+        if binding is not None:
+            if binding.failed.is_set() and not binding.disconnected:
+                raise BridgeError(
+                    "Discord route revoked. Check permissions and queue."
+                ) from None
+            binding.disconnected = True
+        raise DiscordDisconnected(
+            "Discord unavailable. Check message delivery locally."
+        ) from None
 
 
 def check_access(target, guilds, *, allow_public_probe):
@@ -36,17 +64,18 @@ def check_access(target, guilds, *, allow_public_probe):
         and channel.permissions_for(me).view_channel
     ]
     if extra or len(guilds) > 1:
-        log.warning(
-            "Bot has access outside this route. Other visible channels: %s; "
-            "other servers: %d. Review Discord permissions before sharing.",
-            ", ".join(extra) or "none",
-            len(guilds) - 1,
+        return (
+            "Bot has access outside this route. "
+            f"Other visible channels: {', '.join(extra) or 'none'}; "
+            f"other servers: {len(guilds) - 1}. Review Discord permissions before sharing."
         )
+    return ""
 
 
 class Card(discord.ui.View):
-    def __init__(self, route, text, decide, deny):
+    def __init__(self, route, text, decide, deny, binding=None):
         super().__init__(timeout=300)
+        self.binding = binding
         self.route, self.text, self.decide = route, text, decide
         self.expires = time.monotonic() + 300
         self.sent = False
@@ -62,11 +91,14 @@ class Card(discord.ui.View):
             return
         self.closed = True
         self.stop()
+        if self.binding and not self.binding.online:
+            return
         try:
-            await self.message.edit(
-                content=self.text + "\n**" + status + "**", view=None
+            await rest(
+                self.message.edit(content=self.text + "\n**" + status + "**", view=None)
             )
-        except discord.HTTPException:
+        except (discord.HTTPException, DiscordDisconnected):
+            # An edit is cosmetic. Never mask the reason for stopping the route.
             log.warning("Could not remove expired buttons. Decisions remain disabled.")
 
     async def on_timeout(self):
@@ -75,6 +107,7 @@ class Card(discord.ui.View):
     async def choose(self, interaction, decision):
         allowed = (
             not self.closed
+            and (not self.binding or self.binding.online)
             and self.decide
             and time.monotonic() < self.expires
             and interaction.message
@@ -91,6 +124,7 @@ class Card(discord.ui.View):
         try:
             sent = (
                 not self.closed
+                and (not self.binding or self.binding.online)
                 and time.monotonic() < self.expires
                 and await self.decide(self, decision)
             )
@@ -102,16 +136,16 @@ class Card(discord.ui.View):
         await interaction.followup.send(note, ephemeral=True)
 
     @discord.ui.button(label="Approve once", style=discord.ButtonStyle.primary)
-    async def approve(self, interaction, button):
+    async def approve(self, interaction, _button):
         await self.choose(interaction, "accept")
 
     @discord.ui.button(label="Decline", style=discord.ButtonStyle.danger)
-    async def decline(self, interaction, button):
+    async def decline(self, interaction, _button):
         await self.choose(interaction, self.deny)
 
 
 class Gateway(discord.Client):
-    def __init__(self, bot, guild, channel, *, state=None):
+    def __init__(self, bot, *, state):
         super().__init__(
             intents=discord.Intents(
                 guilds=True, guild_messages=True, message_content=True
@@ -119,37 +153,142 @@ class Gateway(discord.Client):
             allowed_mentions=discord.AllowedMentions.none(),
             max_messages=None,
         )
-        self.expected = (bot, guild, channel)
+        self.bot_id = bot
         self.state_directory = state
+        self.channels = {}
+        self.disconnected = asyncio.Event()
+        self.ready = asyncio.Event()
+        self.suspension = None
+        self.login_error = None
+
+    async def on_ready(self):
+        # READY replaces cached objects. Finish all checks before releasing queues.
+        self.recheck()
+        self.cancel_suspension()
+        self.ready.set()
+
+    async def on_resumed(self):
+        await self.on_ready()
+
+    def cancel_suspension(self):
+        if self.suspension:
+            self.suspension.cancel()
+            self.suspension = None
+
+    def expire_suspension(self):
+        for binding in self.channels.values():
+            binding.failure_reason = "Discord did not resume within five minutes."
+            binding.failed.set()
+
+    async def before_identify_hook(self, shard_id, *, initial=False):
+        if self.user is None or self.user.id != self.bot_id:
+            raise BridgeError("Token does not match the specified Discord bot.")
+        # Other managers can claim the next slot while we sleep.
+        while True:
+            delay = await asyncio.to_thread(
+                identify_delay, self.state_directory, self.user.id
+            )
+            if not delay:
+                return
+            await asyncio.sleep(delay)
+
+    async def on_message(self, message):
+        binding = self.channels.get(message.channel.id)
+        if binding:
+            await binding.on_message(message)
+
+    def disconnect_routes(self):
+        self.cancel_suspension()
+        self.ready.clear()
+        self.disconnected.set()
+        for binding in self.channels.values():
+            if not binding.failed.is_set():
+                binding.disconnected = True
+            binding.failed.set()
+
+    async def on_disconnect(self):
+        # discord.py can resume this same client; Link handles terminal exits.
+        if self.ready.is_set():
+            self.ready.clear()
+            self.suspension = asyncio.get_running_loop().call_later(
+                300, self.expire_suspension
+            )
+
+    async def on_guild_channel_update(self, _before, _after):
+        self.recheck()
+
+    def recheck(self):
+        for binding in self.channels.values():
+            if hasattr(binding, "target"):
+                try:
+                    previous = binding.warning
+                    binding.reverify()
+                    if binding.warning and binding.warning != previous:
+                        log.warning("%s", binding.warning)
+                except BridgeError as exc:
+                    binding.failure_reason = str(exc)
+                    binding.failed.set()
+
+    async def on_guild_channel_create(self, _channel):
+        self.recheck()
+
+    async def on_guild_join(self, _guild):
+        self.recheck()
+
+    async def on_guild_role_update(self, _before, _after):
+        self.recheck()
+
+    async def on_guild_role_delete(self, _role):
+        self.recheck()
+
+    async def on_member_update(self, _before, after):
+        if after.id == self.bot_id:
+            self.recheck()
+
+    async def on_guild_channel_delete(self, channel):
+        if channel.id in self.channels:
+            self.channels[channel.id].failed.set()
+
+    async def on_guild_remove(self, guild):
+        for binding in self.channels.values():
+            if binding.expected[1] == guild.id:
+                binding.failed.set()
+
+    async def on_error(self, event, *_args, **_kwargs):
+        log.error("Discord event failed: %s", event)
+        for binding in self.channels.values():
+            binding.failed.set()
+
+
+class Binding:
+    """All mutable delivery and approval state belongs to one channel."""
+
+    def __init__(self, gateway, guild, channel):
+        self.gateway = gateway
+        self.expected = (gateway.bot_id, guild, channel)
         self.route = None
         self.inbox = None
         self.failed = asyncio.Event()
+        self.failure_reason = None
+        self.disconnected = False
+        self.warning = ""
+        self.snapshot = None
+        self.unconfirmed = False
 
-    async def before_identify_hook(self, shard_id, *, initial=False):
-        if self.state_directory is None:
-            return await super().before_identify_hook(shard_id, initial=initial)
-        if self.user is None or self.user.id != self.expected[0]:
-            raise BridgeError("Token does not match the specified Discord bot.")
-        while delay := await asyncio.to_thread(
-            identify_delay, self.state_directory, self.user.id
-        ):
-            await asyncio.sleep(delay)
+    @property
+    def online(self):
+        return self.gateway.ready.is_set() and not self.failed.is_set()
+
+    def report(self, message):
+        return f"{message}\nWarning: {self.warning}" if self.warning else message
 
     async def verify(self, *, allow_public_probe=False, approvals=False):
-        bot, guild, channel = self.expected
-        if self.user.id != bot:
+        bot, _, _ = self.expected
+        if self.gateway.user.id != bot:
             raise BridgeError("Token does not match the specified Discord bot.")
-        app = await self.application_info()
-        target = self.get_channel(channel)
-        if (
-            not isinstance(target, discord.TextChannel)
-            or target.is_news()
-            or target.guild.id != guild
-        ):
-            raise BridgeError(
-                "Expected a visible regular text channel in the selected server."
-            )
-        check_access(target, self.guilds, allow_public_probe=allow_public_probe)
+        app = await rest(self.gateway.application_info(), self)
+        await self.gateway.ready.wait()
+        self.reverify(allow_public_probe=allow_public_probe)
         if app.team is not None or app.owner is None:
             raise BridgeError(
                 "A personal bot application is required for owner verification."
@@ -159,12 +298,32 @@ class Gateway(discord.Client):
                 "This bot sends button clicks to an Interactions Endpoint URL. "
                 "Omit --approvals or use a separate bot."
             )
-        self.target = target
-        print(
-            f"Verified Discord sender {target.guild.me.display_name!r} (bot {bot}) in channel {channel}.",
-            flush=True,
-        )
         return app.owner.id
+
+    def reverify(self, *, allow_public_probe=False):
+        _, guild, channel = self.expected
+        target = self.gateway.get_channel(channel)
+        if (
+            not isinstance(target, discord.TextChannel)
+            or target.is_news()
+            or target.guild.id != guild
+        ):
+            raise BridgeError(
+                "Expected a visible regular text channel in the selected server."
+            )
+        self.warning = check_access(
+            target, self.gateway.guilds, allow_public_probe=allow_public_probe
+        )
+        snapshot = {
+            who.id: tuple(mask.value for mask in grant.pair())
+            for who, grant in target.overwrites.items()
+        }
+        if self.snapshot is None:
+            self.snapshot = snapshot
+        elif snapshot != self.snapshot:
+            raise BridgeError("Channel permissions changed. Verify the pairing again.")
+        self.target = target
+        self.sender = target.guild.me.display_name
 
     async def on_message(self, message):
         if (
@@ -182,51 +341,6 @@ class Gateway(discord.Client):
             except asyncio.QueueFull:
                 self.failed.set()
 
-    async def on_disconnect(self):
-        # A missed event could invalidate a pending decision. Never replay old chat.
-        self.failed.set()
-
-    async def on_guild_channel_update(self, before, after):
-        if after.id == self.expected[2] and before.overwrites != after.overwrites:
-            self.failed.set()
-        else:
-            self.recheck()
-
-    def recheck(self):
-        if hasattr(self, "target"):
-            try:
-                check_access(self.target, self.guilds, allow_public_probe=False)
-            except BridgeError:
-                self.failed.set()
-
-    async def on_guild_channel_create(self, channel):
-        self.recheck()
-
-    async def on_guild_join(self, guild):
-        self.recheck()
-
-    async def on_guild_role_update(self, before, after):
-        self.recheck()
-
-    async def on_guild_role_delete(self, role):
-        self.recheck()
-
-    async def on_member_update(self, before, after):
-        if after.id == self.expected[0]:
-            self.recheck()
-
-    async def on_guild_channel_delete(self, channel):
-        if channel.id == self.expected[2]:
-            self.failed.set()
-
-    async def on_guild_remove(self, guild):
-        if guild.id == self.expected[1]:
-            self.failed.set()
-
-    async def on_error(self, event, *args, **kwargs):
-        log.error("Discord event failed: %s", event)
-        self.failed.set()
-
     async def say(self, text):
         if SECRET.search(text):
             text = "Potential credential in message. View locally."
@@ -237,15 +351,18 @@ class Gateway(discord.Client):
                 chunk = chunk[:1000]
             text = text[len(chunk) :]
             if chunk.strip():
+                while not self.gateway.ready.is_set() and not self.failed.is_set():
+                    await self.gateway.ready.wait()
                 if self.failed.is_set():
                     raise BridgeError("Discord route unavailable. Delivery stopped.")
-                await self.target.send(chunk, suppress_embeds=True)
+                await rest(self.target.send(chunk, suppress_embeds=True), self)
 
     async def card(self, text, decide, deny):
         if self.failed.is_set():
             raise BridgeError("Discord route unavailable. Review the request locally.")
-        card = Card(self.route, text, decide, deny)
-        card.message = await self.target.send(
-            text, view=card if decide else None, suppress_embeds=True
+        card = Card(self.route, text, decide, deny, self)
+        card.message = await rest(
+            self.target.send(text, view=card if decide else None, suppress_embeds=True),
+            self,
         )
         return card

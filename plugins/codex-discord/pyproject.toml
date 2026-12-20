@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codex-discord"
+version = "0.10.0"
+description = "Codex Discord bridge and optional Desktop launcher"
+requires-python = ">=3.11"
+dynamic = ["dependencies"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["bridge/requirements.txt"]}
+
+[project.scripts]
+codex-discord = "codex_discord.__main__:cli"
+codex-discord-desktop = "codex_discord.desktop:launch"
+codex-discord-runtime = "codex_discord.desktop:runtime"
+
+[project.gui-scripts]
+codex-discord-gui = "codex_discord.desktop:gui"
+
+[tool.setuptools]
+packages = ["codex_discord"]
+package-dir = {codex_discord = "bridge"}
+
+[tool.setuptools.package-data]
+codex_discord = ["icons/*.icns", "icons/*.ico"]

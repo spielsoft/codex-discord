@@ -1,4 +1,4 @@
-"""Companion for a single live Codex conversation."""
+"""One bridge per local Codex server, one private channel per conversation."""
 
 from pathlib import Path
 

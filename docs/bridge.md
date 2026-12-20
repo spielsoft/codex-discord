@@ -1,53 +1,92 @@
-# One Discord channel, one live Codex thread
+# How the bridge works
 
-Run the bridge on each agent's computer. Use a private regular text channel
-per agent. Prefer a matching bot name, or explicitly share a sender across
-channels with `--share-bot`. The Discord account that owns the bot is the only
-supported operator. Use a disposable project first.
+A **route** pairs one loaded Codex thread and its project directory with one
+private Discord text channel, bot and operator. The operator is the personal
+owner of the Discord application. The channel determines the destination;
+the agent does not choose where to send a reply.
 
-## Start here
+See the [pairing guide](../plugins/codex-discord/skills/discord/references/bridge.md)
+for commands and [security](../SECURITY.md) for access requirements. The
+implementation lives in [the plugin](../plugins/codex-discord/bridge).
 
-Follow [the complete setup guide](../plugins/codex-discord/skills/discord/references/bridge.md)
-for the existing-server invitation, private channel permissions, token,
-session and round-trip checks. From a checkout, run its commands at the
-repository root. The plugin contains the implementation; the repository's
-`bridge/` entry point loads that same code.
+## Finding the right conversation
 
-## Verification
+`check` looks for the launching Codex process and its listener. With no
+app-server ancestor, it can check the standard private Unix socket. For
+an explicit endpoint, use a private socket or an authenticated loopback
+port with the corresponding local server key. The bridge requires a match
+in `thread/loaded/list`; a saved conversation ID alone is insufficient.
 
-```sh
-python -B -m unittest discover -s bridge/tests -v
-```
+`run` repeats the check before requesting Discord credentials. When attaching,
+it checks the thread ID and project directory, subscribes using `thread/resume`
+and verifies a read-only or workspace-write sandbox with approvals enabled,
+network access off and no writable roots overlapping private bridge storage
+or the socket directory. The Codex reader checks reported settings changes
+even when Discord delivery is paused.
+It identifies any active turn without replaying prior messages. A different
+project or an incompatible settings update stops sharing.
 
-To include the two optional integration tests, set `BRIDGE_TEST_CODEX` to an
-absolute Codex **binary** path for the test process. They run temporary local
-servers, simulated model responses and synthetic Discord events, and reject
-all actual command requests. No Discord credentials needed. The portable suite
-is configured for Windows and macOS CI. Before live use, verify on the target
-machine that a local message and Discord reply appear once on each side, that
-both clients see the same test prompt, and that declining on either side
-disables the other prompt. Test with harmless commands only.
+### Desktop and CLI
 
-### Live acceptance check on macOS
+The local UI and bridge must reach the same app-server process. For CLI
+sessions, `serve` starts a local authenticated server and `local` connects
+the CLI. An existing private standard I/O connection cannot accept a second
+client.
 
-Two messages sent through a signed-in Discord browser reached the same running
-Codex conversation. The first response recalled a word introduced only in
-the local chat. The second reused the word and returned the result of a new
-calculation. The local client matched the two Discord message IDs, and the
-browser showed both replies.
+For Desktop, the optional [launcher](../plugins/codex-discord/bridge/desktop.py)
+sets a runtime override for one launch. It adapts ordinary app-server stdio
+startup and passes helper invocations to the native executable. The
+[relay](../plugins/codex-discord/bridge/relay.py) forwards JSON lines between
+Desktop and the bundled server over a private Unix socket on macOS or
+authenticated loopback on Windows. It does not make approval decisions.
+This uses an undocumented Desktop startup option; verify after app updates.
 
-A separate disposable Codex server used scripted model responses to request
-an innocuous echo command. A human clicked **Approve once** in Discord, a
-local client rejected a second request, and the browser clicked **Reject and
-stop turn** on a third. All three cards retired. Codex reported the third turn
-as interrupted.
+## Sharing a server
 
-The test channel was visible to the server's default role. The one-off harness
-accepted only predetermined owner messages and restricted the conversation's
-outgoing text to expected test answers. This did not test unrestricted live
-sharing, production private-channel setup, GUI attachment or Windows. Keep the
-private-channel check enabled for normal use.
+- The first `run` holds a per-endpoint SQLite lock and hosts the manager.
+  Other callers authenticate over loopback, register their route and exit.
+  An identical pairing returns its current status. Conflicting settings
+  never replace an active route.
+- The manager owns one Gateway connection per bot and a separate Codex
+  connection and event queue per route. Bot reuse requires `--share-bot` on
+  all participants. Locks prevent two local routes from claiming the same
+  channel or thread, including across managers under the same OS account.
+- Token prompts and standalone probes do not hold the manager election lock.
+  `stop --thread` removes one route. The manager exits successfully after
+  the last operator stop, or with an error if the last route failed.
+  Quitting the manager stops all its routes. Saved credentials and message
+  receipts survive; route registrations do not.
 
-Protocol references: [Codex app server](https://developers.openai.com/codex/app-server/),
-[Discord Gateway](https://docs.discord.com/developers/events/gateway) and
-[Discord interactions](https://docs.discord.com/developers/interactions/receiving-and-responding).
+## Message and approval flow
+
+Only the owner's plain text in the paired channel can start a turn or steer
+the active one. The bridge records each accepted message ID in SQLite before
+submission. It marks Discord input with a client ID to avoid echoing it.
+Local user text and the completed reply mirror automatically. Commentary,
+partial answers and tool output stay local.
+
+If Codex rejects input because the targeted turn has ended, the bridge
+reports that nothing was submitted and still delivers the completed answer.
+It never applies that message to a different turn. On a timeout or internal
+error, delivery is uncertain: check the local chat before resending.
+
+An outstanding request blocks new Discord input. With `--approvals`, an
+eligible command can be decided once using a message-bound button. A local
+decision, a completed turn or a stopped route invalidates the controls.
+Only Codex resolves the request. Other prompts require local attention.
+
+During a resumable Discord interruption, `status` reports `suspended`.
+The bridge keeps the Codex connection and pauses each route's bounded
+queue. Buttons are unavailable. On resume or a fresh Ready event, the
+bridge looks up the channel again and verifies the original permission
+overrides before processing queued messages. A mismatch, queue overflow
+or a pause lasting five minutes stops the route. Discord can redeliver
+recent messages on resume; messages older than two minutes at processing
+time are refused. No chat history is fetched.
+
+A terminated Gateway connection or transient Discord send failure can trigger
+up to three reconnect attempts, with delays of 2, 4 and 8 seconds. Each
+attempt rechecks the bot, channel and thread. A successful attachment resets
+the count. A fresh connection cannot recover missed messages. An uncertain
+submission stops the route without retrying. If the Codex connection closes, verify the endpoint again
+before reconnecting.

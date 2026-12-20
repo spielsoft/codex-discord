@@ -1,7 +1,7 @@
 {
   "name": "codex-discord",
-  "version": "0.6.0",
-  "description": "Connect one live Codex conversation to a private Discord text channel.",
+  "version": "0.10.0",
+  "description": "Pair live Codex conversations with private Discord channels using one bridge per app server.",
   "author": {
     "name": "SpielSoft",
     "email": "spielman@spielsoft.com",
@@ -34,6 +34,8 @@
       "Check whether this conversation can connect to Discord."
     ],
     "brandColor": "#5865F2",
+    "composerIcon": "./bridge/icons/launcher.png",
+    "logo": "./bridge/icons/launcher.png",
     "websiteURL": "https://github.com/SpielSoft/codex-discord"
   }
 }

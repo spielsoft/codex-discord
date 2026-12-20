@@ -3,11 +3,13 @@
 import json
 import re
 import sqlite3
+import time
 from collections import deque
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from .codex import BridgeError, verify_settings
+from .codex import BridgeError, InputRejected, verify_settings
 
 
 @dataclass(frozen=True)
@@ -39,8 +41,11 @@ COMMAND = "item/commandExecution/requestApproval"
 SECRET = re.compile(
     r"(?i)(?:authorization:|discord(?:app)?\.com/api/webhooks/|"
     r"(?:\b|_)(?:token|password|secret|api[-_]?key)['\"]?\s*[=:]|"
-    r"--(?:[\w-]+[-_])?(?:token|password|secret|api[-_]?key)\s+|"
-    r"\bsk-[\w-]{16,}|[\w-]{22,}\.[\w-]{5,}\.[\w-]{24,})"
+    r"\bsk-[\w-]{16,}|"
+    # Scan each run only once. Commit to its first --, even for repeated dashes.
+    r"(?<![\w-])(?:"
+    r"(?>[\w-]*?--)(?:-|[\w-]+[-_])?(?:token|password|secret|api[-_]?key)\s+|"
+    r"[\w-]{22,}\.[\w-]{5,}\.[\w-]{24,}))"
 )
 
 
@@ -76,7 +81,7 @@ def prompt(method, params, enabled):
 
 
 class Session:
-    def __init__(self, route, server, output, db, failed=None):
+    def __init__(self, route, server, output, db, failed):
         self.route, self.server, self.output, self.db = route, server, output, db
         self.failed = failed
         self.active = None
@@ -96,6 +101,12 @@ class Session:
             return
         if not claim(self.db, message.id):
             return
+        created = getattr(message, "created_at", None)
+        if created is not None and time.time() - created.timestamp() > 120:
+            await self.output.say(
+                "Message arrived late. Nothing submitted; please resend."
+            )
+            return
         if message.attachments or not message.content.strip():
             await self.output.say("Text only. Nothing was submitted.")
             return
@@ -114,6 +125,8 @@ class Session:
             "clientUserMessageId": f"discord:{message.id}",
             "input": [{"type": "text", "text": message.content}],
         }
+        # A Gateway loss can cancel this task during the RPC or its warning.
+        self.output.unconfirmed = True
         try:
             if self.active:
                 await self.server.call(
@@ -122,10 +135,17 @@ class Session:
             else:
                 result = await self.server.call("turn/start", **params)
                 self.active = result["turn"]["id"]
+            self.output.unconfirmed = False
+        except InputRejected as exc:
+            self.output.unconfirmed = False
+            # A queued turn/completed still owns the final reply. Never replay.
+            await self.output.say(str(exc))
         except (TimeoutError, BridgeError, ConnectionError):
-            await self.output.say(
-                "Delivery unconfirmed. Check the local chat before retrying."
-            )
+            # A failed warning must not turn an uncertain RPC into a reconnect.
+            with suppress(BridgeError):
+                await self.output.say(
+                    "Delivery unconfirmed. Check the local chat before retrying."
+                )
             raise
 
     async def event(self, packet):
@@ -143,46 +163,9 @@ class Session:
             self.active = params["turn"]["id"]
         elif "id" in packet and (
             method.endswith("/requestApproval")
-            or method
-            in (
-                "item/permissions/requestApproval",
-                "item/tool/requestUserInput",
-                "tool/requestUserInput",
-                "mcpServer/elicitation/request",
-                "applyPatchApproval",
-                "execCommandApproval",
-            )
+            or method in ("item/tool/requestUserInput", "mcpServer/elicitation/request")
         ):
-            key = packet["id"]
-            if key in self.cards or params.get("turnId") in self.finished:
-                return
-            text, enabled = prompt(
-                method,
-                params,
-                self.route.approvals
-                and bool(self.active)
-                and self.active == params.get("turnId"),
-            )
-            choices = params.get("availableDecisions")
-            deny = "cancel" if choices and "decline" not in choices else "decline"
-
-            async def decide(card, decision):
-                if (
-                    (self.failed is not None and self.failed.is_set())
-                    or self.cards.get(key) is not card
-                    or self.active != params.get("turnId")
-                    or not enabled
-                    or decision not in ("accept", deny)
-                    or card.sent
-                ):
-                    return False
-                card.sent = True
-                await self.server.answer(key, decision)
-                return True
-
-            self.cards[key] = await self.output.card(
-                text, decide if enabled else None, deny
-            )
+            await self.request(packet["id"], method, params)
         elif method == "item/completed" and params.get("turnId") == self.active:
             item = params["item"]
             if (
@@ -198,7 +181,7 @@ class Session:
                     )
                     if text:
                         await self.output.say("**Local user**\n" + text)
-            elif item.get("phase") in ("final_answer", "finalAnswer", None):
+            elif item.get("phase") in ("final_answer", None):
                 self.final = item["text"]
         elif method == "turn/completed":
             turn = params["turn"]
@@ -214,6 +197,36 @@ class Session:
             elif self.final:
                 await self.output.say(self.final)
             self.final = None
+
+    async def request(self, key, method, params):
+        if key in self.cards or params.get("turnId") in self.finished:
+            return
+        text, enabled = prompt(
+            method,
+            params,
+            self.route.approvals
+            and bool(self.active)
+            and self.active == params.get("turnId"),
+        )
+        choices = params.get("availableDecisions")
+        deny = "cancel" if choices and "decline" not in choices else "decline"
+
+        async def decide(card, decision):
+            if (
+                self.failed.is_set()
+                or self.cards.get(key) is not card
+                or self.active != params.get("turnId")
+                or decision not in ("accept", deny)
+                or card.sent
+            ):
+                return False
+            card.sent = True
+            await self.server.answer(key, decision)
+            return True
+
+        self.cards[key] = await self.output.card(
+            text, decide if enabled else None, deny
+        )
 
     async def clear(self, key, status):
         card = self.cards.pop(key, None)

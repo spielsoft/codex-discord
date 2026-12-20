@@ -57,11 +57,14 @@ def identify_delay(directory, bot):
         return 0
 
 
-def directory():
+def directory(*, create=True):
     path = Path.home() / ".codex-discord-bridge"
     if path.resolve().is_relative_to(REPO_ROOT):
         raise BridgeError("Refusing to store bridge state in the repository.")
-    path.mkdir(mode=0o700, exist_ok=True)
+    if create:
+        path.mkdir(mode=0o700, exist_ok=True)
+    elif not path.exists():
+        return path
     check(path, directory=True)
     return path
 
@@ -99,7 +102,10 @@ def read(path):
         check(path)
     except FileNotFoundError:
         return None
-    return path.read_text(encoding="utf-8").strip()
+    try:
+        return path.read_text(encoding="utf-8-sig").strip()
+    except UnicodeDecodeError:
+        raise BridgeError("Save the token file as UTF-8 text.") from None
 
 
 def prompt():

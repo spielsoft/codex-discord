@@ -33,6 +33,53 @@ class Storage(unittest.TestCase):
             with self.assertRaises(BridgeError):
                 read(path)
 
+    def test_utf8_token_file_accepts_bom(self):
+        path = self.state / "bot.key"
+        store(path, "\ufefffixture\r\n")
+        self.assertEqual(read(path), "fixture")
+
+    def test_utf16_token_file_reports_required_encoding(self):
+        path = self.state / "bot.key"
+        store(path, "")
+        path.write_bytes("fixture\r\n".encode("utf-16"))
+        with self.assertRaisesRegex(BridgeError, "UTF-8") as error:
+            read(path)
+        self.assertNotIn("fixture", str(error.exception))
+
+    def test_missing_project_or_file_reports_directory_error(self):
+        file = self.state / "file"
+        file.touch()
+        for path in (self.state / "missing", file):
+            with (
+                contextlib.redirect_stderr(io.StringIO()) as errors,
+                self.assertRaises(SystemExit) as exit_code,
+            ):
+                parse(["local", "--project", str(path)])
+            self.assertEqual(exit_code.exception.code, 2)
+            self.assertIn("Choose an existing project directory.", errors.getvalue())
+
+    def test_check_does_not_create_state_or_prompt_for_discord(self):
+        with (
+            patch("bridge.__main__.directory", return_value=self.state) as directory,
+            patch("bridge.__main__.prompt") as prompt,
+            patch("bridge.__main__.invoke") as service,
+            self.assertRaisesRegex(BridgeError, "No bridge server key"),
+        ):
+            main(["check", "--thread", str(uuid4()), "--port", "46137"])
+        directory.assert_called_once_with(create=False)
+        prompt.assert_not_called()
+        service.assert_not_called()
+        self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_unreachable_endpoint_does_not_claim_thread_is_absent(self):
+        store(self.state / "server-46137.key", "fixture")
+        with (
+            patch("bridge.__main__.directory", return_value=self.state),
+            patch("bridge.__main__.connected", side_effect=ConnectionRefusedError),
+            self.assertRaisesRegex(BridgeError, "unverified"),
+        ):
+            main(["check", "--thread", str(uuid4()), "--port", "46137"])
+
     def probe_args(self):
         return [
             "probe",
@@ -52,9 +99,8 @@ class Storage(unittest.TestCase):
         with (
             patch("bridge.__main__.directory", return_value=self.state),
             patch("bridge.__main__.prompt", return_value="dummy") as prompt,
-            patch("bridge.__main__.service") as service,
-            patch("bridge.__main__.Gateway"),
-            patch("bridge.__main__.local_command", return_value="local"),
+            patch("bridge.__main__.invoke", return_value="verified") as service,
+            patch("bridge.__main__.check_thread", return_value="local"),
             contextlib.redirect_stdout(io.StringIO()) as output,
         ):
             self.assertEqual(main([*args, "--remember"]), 0)
@@ -63,7 +109,9 @@ class Storage(unittest.TestCase):
             self.assertEqual(
                 main(["run", *args[1:], "--user", "3", "--thread", str(uuid4())]), 0
             )
-            self.assertEqual(service.await_args.args[1], "dummy")
+            self.assertIsNone(service.await_args.args[2]["token"])
+            self.assertEqual(service.await_args.kwargs["bearer"], "local")
+            self.assertNotIn("bearer", service.await_args.args[2])
             prompt.assert_called_once()
             self.assertNotIn("dummy", output.getvalue())
 
@@ -71,8 +119,7 @@ class Storage(unittest.TestCase):
         with (
             patch("bridge.__main__.directory", return_value=self.state),
             patch("bridge.__main__.prompt", return_value="dummy"),
-            patch("bridge.__main__.service") as service,
-            patch("bridge.__main__.Gateway"),
+            patch("bridge.__main__.invoke", return_value="verified") as service,
         ):
             main(self.probe_args())
             service.side_effect = BridgeError("Rejected")
@@ -135,20 +182,18 @@ class Storage(unittest.TestCase):
         with (
             patch("bridge.__main__.directory", return_value=self.state),
             patch("bridge.__main__.prompt") as prompt,
-            patch("bridge.__main__.service") as service,
-            patch("bridge.__main__.Gateway"),
-            patch("bridge.__main__.local_command", return_value="local"),
+            patch("bridge.__main__.invoke", return_value="verified") as service,
+            patch("bridge.__main__.check_thread", return_value="local"),
             reserve(self.state, 11, 1, str(uuid4()), share_bot=True),
         ):
             self.assertEqual(main([*args, "--remember"]), 0)
             self.assertEqual(
                 main(["run", *args[1:], "--user", "3", "--thread", str(uuid4())]), 0
             )
-            with self.assertRaises(BridgeError):
-                main(self.probe_args())
+
             self.assertEqual(service.await_count, 2)
             self.assertTrue(
-                all(call.args[1] == "dummy" for call in service.await_args_list)
+                all(call.args[2]["token"] is None for call in service.await_args_list)
             )
             prompt.assert_not_called()
 
@@ -161,7 +206,7 @@ class Storage(unittest.TestCase):
             self.assertEqual(identify_delay(self.state, 1), 5)
 
     def test_shared_route_from_separate_process(self):
-        # The real bridge instances are independent processes, not tasks.
+        # Different Codex endpoints can have separate manager processes.
         script = """
 import sys
 from pathlib import Path
@@ -223,6 +268,23 @@ with reserve(root, 1, 3, "b", share_bot=True):
             "cwd": str(self.state),
         }
         verify_settings(allowed, self.state)
+        for policy in (
+            {"type": "readOnly", "networkAccess": True},
+            {"type": "workspaceWrite", "networkAccess": True},
+            {"type": "workspaceWrite", "writableRoots": [str(Path.home())]},
+            {
+                "type": "workspaceWrite",
+                "writableRoots": [str(Path.home() / ".codex-discord")],
+            },
+            {
+                "type": "workspaceWrite",
+                "writableRoots": [str(Path.home() / ".codex-discord-bridge")],
+            },
+        ):
+            with self.subTest(policy=policy), self.assertRaises(BridgeError):
+                verify_settings({**allowed, "sandboxPolicy": policy}, self.state)
+        with self.assertRaises(BridgeError):
+            verify_settings(allowed, self.state, self.state / "socket")
         for change in [
             {"approvalPolicy": "never"},
             {"sandboxPolicy": {"type": "dangerFullAccess"}},
