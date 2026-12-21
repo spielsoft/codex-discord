@@ -91,6 +91,26 @@ class Routing(unittest.IsolatedAsyncioTestCase):
         self.out.say.assert_awaited_once()
         self.assertIn("late", self.out.say.await_args.args[0])
 
+    async def test_prose_exceptions_apply_to_messages_only(self):
+        text = "Use --api-key VALUE on the command line."
+        target = Obj(send=AsyncMock())
+        binding = Obj(
+            target=target, failed=asyncio.Event(), gateway=Obj(ready=asyncio.Event())
+        )
+        binding.gateway.ready.set()
+        await Binding.say(binding, text)
+        target.send.assert_awaited_once_with(text, suppress_embeds=True)
+        await self.session.submit(message(content=text))
+        self.server.call.assert_awaited_once()
+        mixed = text + "\npassword=x"
+        await Binding.say(binding, mixed)
+        self.assertNotIn("password=x", target.send.await_args.args[0])
+        await self.session.submit(message(id=56, content=mixed))
+        self.server.call.assert_awaited_once()
+        self.assertIn("Potential credential", self.out.say.await_args.args[0])
+        params = {**self.request["params"], "reason": text}
+        self.assertFalse(prompt(COMMAND, params, True)[1])
+
     async def test_two_gateways_same_bot_filter_messages_and_approval_buttons(self):
         # Discord can deliver both channels' events to both connections.
         sessions = []
@@ -355,15 +375,22 @@ class Routing(unittest.IsolatedAsyncioTestCase):
         }
 
         async def update(thread, **changes):
-            await self.session.event(
-                {
-                    "method": "thread/settings/updated",
-                    "params": {
-                        "threadId": thread,
-                        "threadSettings": settings | changes,
-                    },
-                }
-            )
+            async def packets():
+                yield json.dumps(
+                    {
+                        "method": "thread/settings/updated",
+                        "params": {
+                            "threadId": thread,
+                            "threadSettings": settings | changes,
+                        },
+                    }
+                )
+
+            client = Codex(packets())
+            with self.assertRaisesRegex(BridgeError, "disconnected"):
+                await client.read()
+            client.scope = (self.route.thread, self.route.project)
+            await self.session.event(client.events.get_nowait())
 
         await update("other", approvalPolicy="never")
         await update("only")

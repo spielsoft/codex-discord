@@ -38,8 +38,8 @@ def claim(db: sqlite3.Connection, message: int):
 
 
 COMMAND = "item/commandExecution/requestApproval"
-SECRET = re.compile(
-    r"(?i)(?:authorization:|discord(?:app)?\.com/api/webhooks/|"
+_MARKER = (
+    r"(?:authorization:|discord(?:app)?\.com/api/webhooks/|"
     r"(?:\b|_)(?:token|password|secret|api[-_]?key)['\"]?\s*[=:]|"
     r"\bsk-[\w-]{16,}|"
     # Scan each run only once. Commit to its first --, even for repeated dashes.
@@ -47,6 +47,18 @@ SECRET = re.compile(
     r"(?>[\w-]*?--)(?:-|[\w-]+[-_])?(?:token|password|secret|api[-_]?key)\s+|"
     r"[\w-]{22,}\.[\w-]{5,}\.[\w-]{24,}))"
 )
+# Commands may pass even a literal placeholder as a credential. Only allow
+# recognizable code and prose in messages, at the individual marker position.
+_APPROVAL_SECRET = re.compile(_MARKER, re.IGNORECASE)
+_EXAMPLE = (
+    r"(?<=[(,])(?:token|password|secret|api_key):[ \t]*(?:str|bytes)[ \t]*\)"
+    r"|(?-i:(?<=\bmax)_token)[ \t]*=[ \t]*[0-9]{1,7}(?=[.,;]?(?:\s|$))"
+    r"|authorization:[ \t]+header[ \t]+(?:is|was|will|should)\b"
+    r"|(?:token|password|secret|api[-_]?key):[ \t]+field[ \t]+(?:label|name)\b"
+    r"|(?:(?<=\buse )|(?<=\bpass ))--api[-_]?key"
+    r"[ \t]+(?-i:VALUE)(?=[.,;]?(?:\s|$))"
+)
+SECRET = re.compile(rf"(?!{_EXAMPLE}){_MARKER}", re.IGNORECASE)
 
 
 def prompt(method, params, enabled):
@@ -66,7 +78,7 @@ def prompt(method, params, enabled):
     fields = {"command": command, "directory": cwd, "reason": params.get("reason")}
     detail = json.dumps(fields, ensure_ascii=True, indent=2)
     if (
-        any(SECRET.search(str(value)) for value in fields.values())
+        any(_APPROVAL_SECRET.search(str(value)) for value in fields.values())
         or "`" in detail
         or len(detail) > 1600
     ):
@@ -156,6 +168,7 @@ class Session:
         if method in ("thread/closed", "thread/archived"):
             raise BridgeError("The shared thread closed.")
         if method == "thread/settings/updated":
+            # A notification can be queued before attach sets the reader's scope.
             verify_settings(params["threadSettings"], self.route.project)
         elif method == "serverRequest/resolved":
             await self.clear(params["requestId"], "Resolved in Codex")
