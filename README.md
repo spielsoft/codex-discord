@@ -59,8 +59,10 @@ before deciding which registration to keep.
   bridge there and verifies it. The printed bridge command also appears in
   `~/.codex-discord/runtime.json`. No shell activation or PATH edit is needed.
 - When supported Desktop paths are detected it adds **ChatGPT with Discord**
-  to your macOS Applications folder or Windows Start menu. The normal app
-  stays unchanged. Linux supports CLI sessions only. For CLI-only setup use
+  to your macOS Applications folder or the Windows Start menu and Desktop.
+  On Windows it also refreshes an existing bridge taskbar shortcut if found.
+  It never pins a new shortcut. The normal app stays unchanged.
+  Linux supports CLI sessions only. For CLI-only setup use
   `--no-desktop` (PowerShell: `-NoDesktop`). For custom paths see the
   [pairing guide](plugins/codex-discord/skills/discord/references/bridge.md#optional-shared-desktop-launch-experimental).
 
@@ -74,6 +76,10 @@ reported Desktop issue and rerun the installer to refresh the shortcut.
 
 Reload Codex when convenient. If Desktop uses a private server, save your
 work, quit the app yourself and open **ChatGPT with Discord** to share one.
+**The shared listener starts at launch, before Discord pairing.** It serves
+all chats on that server. On Windows, sandboxed commands may reach loopback
+even with network access disabled. Use a trusted local drive and protect
+the private state directory from sandbox access. Never forward the port.
 The shortcut does not automatically connect any conversation to Discord.
 
 ### Update or repair
@@ -86,6 +92,8 @@ environment directories are retained for running sessions; remove an old
 `env-*` directory only after checking it is inactive and no process uses it.
 The installer never needs a Discord token. Bot credentials and message
 receipts live separately in `~/.codex-discord-bridge`.
+On Windows use the current bridge command for both Desktop and CLI
+sessions. Bridges before 0.10.3 cannot open the new temporary server key.
 
 ## Connect a conversation
 

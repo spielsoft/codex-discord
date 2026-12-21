@@ -131,9 +131,9 @@ listener or share the private directory. Use a trusted computer only.
 1. Ask whether the operator wants a single shared launch. Let existing work
    finish first. Don't close Desktop, enable remote control or change
    another integration. Use a project without equipment.
-2. Find **ChatGPT with Discord** in the user's Applications folder on macOS
-   or the Windows Start menu. If missing, ask to rerun the same installer
-   without the CLI-only option. For a nonstandard macOS location use
+2. Find **ChatGPT with Discord** in the user's Applications folder on macOS.
+   On Windows check the Start menu and Desktop. If missing, ask to rerun
+   the same installer without the CLI-only option. For a nonstandard macOS location use
    `sh install.sh --app "/absolute/path/ChatGPT.app"`. On Windows, if
    automatic discovery misses Desktop, specify both the installed Desktop
    executable and its **own** bundled runtime, not an unrelated CLI. First
@@ -399,9 +399,12 @@ verify **Guild Install** included the bot. For denied channel access check
 member overrides, not the token. If another writer owns the chat, verify
 the server again rather than starting a second writer.
 
-A server key is temporary and separate from the bot token. If a crash leaves
-`server-PORT.key` behind, confirm that no server still owns that port before
-removing that specific key, or choose another port. Removing a bot or
+A server key is temporary and separate from the bot token. On Windows,
+Desktop and CLI servers launched with 0.10.3 or later need a bridge from
+0.10.3 or later to read the key. Use the private command in the current
+installation record. If you find a stale `server-PORT.key`, confirm
+that no server still owns that port before removing that specific key,
+or choose another port. Removing a bot or
 rotating its token affects every route using that identity.
 
 ## What gets through
