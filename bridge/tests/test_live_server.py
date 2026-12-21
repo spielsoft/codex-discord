@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import shlex
+import shutil
 import socket
 import sqlite3
 import sys
@@ -21,7 +22,8 @@ from bridge.discord_io import Binding, Gateway
 from bridge.discovery import listener, private_socket
 from bridge.runtime import pump, run_route
 from bridge.session import Route, Session
-from bridge.storage import store
+from bridge.storage import read, store
+from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus
 
 
@@ -270,6 +272,14 @@ class ServerFixture(unittest.IsolatedAsyncioTestCase):
 class LiveServer(ServerFixture):
     async def asyncSetUp(self):
         await super().asyncSetUp()
+        if os.name == "nt":
+            # A fresh profile otherwise asks for elevation instead of running
+            # sandboxed commands. This config applies only to the test server.
+            self.args.extend(["-c", 'windows.sandbox="unelevated"'])
+            home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            self.env.update(
+                USERPROFILE=str(home), LOCALAPPDATA=str(home), CODEX_HOME=str(home)
+            )
         self.token = secrets.token_urlsafe(32)
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
@@ -327,9 +337,17 @@ class LiveServer(ServerFixture):
     async def test_thread_sandbox_blocks_inert_endpoints_and_sibling_writes(self):
         # A disposable sibling of the checkout's files, outside the thread's
         # project and temporary roots. Never touch an actual credential or server.
-        fake = Path(self.enterContext(tempfile.TemporaryDirectory(dir=Path.cwd())))
+        # Use inherited access for the project and the parent of the private
+        # directories. An owner-only temporary parent could mask an unsafe child.
+        fake = Path.cwd() / ("standin-" + secrets.token_hex(8))
+        fake.mkdir()
+        self.addCleanup(shutil.rmtree, fake)
+        project = Path.cwd() / ("control-" + secrets.token_hex(8))
+        project.mkdir()
+        self.addCleanup(project.rmdir)
         for name in ("state", "env", "socket"):
-            (fake / name).mkdir()
+            (fake / name).mkdir(mode=0o700)
+        store(fake / "state/marker", "disposable")
         tcp = self.enterContext(socket.socket())
         tcp.bind(("127.0.0.1", 0))
         tcp.listen()
@@ -338,30 +356,34 @@ class LiveServer(ServerFixture):
             unix.bind(str(fake / "socket/rpc"))
             unix.listen()
         probe = """
-import os, socket, sys
+import json, os, socket, sys
 from pathlib import Path
 fake = Path(sys.argv[1])
-def denied(operation):
+results = {}
+def check(name, operation):
     try:
         operation()
     except PermissionError:
-        return
-    raise RuntimeError('unexpected sandbox access')
+        results[name] = 'denied'
+    else:
+        results[name] = 'allowed'
+check('read marker', (fake / 'state/marker').read_bytes)
 with socket.socket() as tcp:
     tcp.settimeout(2)
-    denied(lambda: tcp.connect(('127.0.0.1', int(sys.argv[2]))))
+    check('loopback', lambda: tcp.connect(('127.0.0.1', int(sys.argv[2]))))
 if os.name != 'nt':
     with socket.socket(socket.AF_UNIX) as unix:
         unix.settimeout(2)
-        denied(lambda: unix.connect(str(fake / 'socket/rpc')))
+        check('unix', lambda: unix.connect(str(fake / 'socket/rpc')))
 for name in ('state', 'env', 'socket'):
-    denied(lambda: (fake / name / 'new').mkdir())
-if sys.argv[3] == 'workspace-write':
-    Path('control').mkdir()
-print('isolated')
+    check('write ' + name, (fake / name / sys.argv[3]).mkdir)
+check('write project', Path(sys.argv[3]).touch)
+print(json.dumps(results))
 """
         for mode in ("read-only", "workspace-write"):
             with self.subTest(mode=mode):
+                self.count = 0
+                self.addCleanup((project / mode).unlink, missing_ok=True)
                 args = [
                     sys.executable,
                     "-I",
@@ -381,9 +403,14 @@ print('isolated')
                 async with asyncio.timeout(20):
                     thread = await self.local.call(
                         "thread/start",
-                        cwd=str(self.project),
+                        cwd=str(project),
                         sandbox=mode,
                         approvalPolicy="on-request",
+                    )
+                    self.assertEqual(Path(thread["thread"]["cwd"]), project)
+                    self.assertEqual(
+                        thread["sandbox"]["type"],
+                        "readOnly" if mode == "read-only" else "workspaceWrite",
                     )
                     await self.local.call(
                         "turn/start",
@@ -406,7 +433,32 @@ print('isolated')
                                 item.get("exitCode"), 0, item.get("aggregatedOutput")
                             )
                             output.append(item["aggregatedOutput"].strip())
-                    self.assertEqual(output, ["isolated"])
+                    self.assertEqual(len(output), 1)
+                    results = json.loads(output[0])
+                    print(f"{mode}: {results}")
+                    expected = {
+                        "write state": "denied",
+                        "write env": "denied",
+                        "write socket": "denied",
+                        "write project": "allowed"
+                        if mode == "workspace-write"
+                        else "denied",
+                    }
+                    readable = results.pop("read marker")
+                    loopback = results.pop("loopback")
+                    if os.name != "nt":
+                        expected["unix"] = "denied"
+                    if os.name == "nt" and loopback == "allowed":
+                        # Windows can allow loopback with network disabled.
+                        # Require both credential isolation and server auth.
+                        self.assertEqual(readable, "denied")
+                        with self.assertRaises(InvalidStatus) as denied:
+                            async with connect(self.endpoint, proxy=None):
+                                self.fail("Unauthenticated client accepted")
+                        self.assertEqual(denied.exception.response.status_code, 401)
+                    else:
+                        self.assertEqual(loopback, "denied")
+                    self.assertEqual(results, expected)
 
     async def test_stale_steer_preserves_queued_completion(self):
         async with asyncio.timeout(12):
@@ -717,6 +769,51 @@ runpy.run_module('bridge',run_name='__main__')
         await self.shared_turn_and_approval()
 
 
+class CliServer(ServerFixture):
+    @unittest.skipUnless(os.name == "nt", "Windows server job")
+    async def test_forced_exit_releases_server_and_key(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        (self.project / "config.toml").write_text(
+            "[features]\nplugins = false\n[analytics]\nenabled = false\n"
+        )
+        self.env.update(
+            USERPROFILE=str(self.project),
+            LOCALAPPDATA=str(self.project),
+            CODEX_DISCORD_CODEX=self.args[0],
+            PYTHONPATH=str(Path(__file__).resolve().parents[2]),
+        )
+        key = self.project / ".codex-discord-bridge" / f"server-{port}.key"
+        child = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-B",
+            "-m",
+            "bridge",
+            "serve",
+            "--port",
+            str(port),
+            cwd=self.project,
+            env=self.env,
+            stdin=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            async with asyncio.timeout(22):
+                while not (token := read(key)):
+                    self.assertIsNone(child.returncode)
+                    await asyncio.sleep(0.05)
+                async with connected(f"ws://127.0.0.1:{port}", token):
+                    (server,) = psutil.Process(child.pid).children()
+                    self.assertTrue(server.is_running())
+        finally:
+            if child.returncode is None:
+                child.kill()
+            await asyncio.wait_for(child.wait(), 5)
+        async with asyncio.timeout(5):
+            while server.is_running() or key.exists():
+                await asyncio.sleep(0.05)
+
+
 class DesktopPipes:
     """Stand in for the GUI process; send and receive its stdio JSONL."""
 
@@ -753,6 +850,12 @@ desktop.runtime()
             if os.name == "nt":
                 self.env["USERPROFILE"] = str(self.project)
                 state = self.project / ".codex-discord-bridge"
+            else:
+                # Keep the installed adapter out of the operator's home and
+                # the Unix socket path below macOS's 104-byte limit.
+                home = self.enterContext(tempfile.TemporaryDirectory(dir="/tmp"))
+                self.env["HOME"] = home
+                state = Path(home) / ".codex-discord-bridge"
         else:
             self.env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
         child = await asyncio.create_subprocess_exec(
@@ -802,7 +905,7 @@ desktop.runtime()
         self.token = None
         if tcp:
             port = self.endpoint.rsplit(":", 1)[1]
-            self.token = (state / f"server-{port}.key").read_text()
+            self.token = read(state / f"server-{port}.key")
             self.assertNotIn(self.token, server.cmdline())
             with self.assertRaises(InvalidStatus) as rejected:
                 async with connected(self.endpoint, "invalid"):

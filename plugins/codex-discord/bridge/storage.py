@@ -81,20 +81,43 @@ def check(path, *, directory=False):
         raise BridgeError("Bridge storage must be private to your user.")
 
 
-def store(path, value):
-    data = value.encode()
+def create(path, *, temporary=False):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    if temporary:
+        flags |= os.O_TEMPORARY
     try:
-        fd = os.open(
-            path,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
-            0o600,
-        )
+        fd = os.open(path, flags, 0o600)
     except FileExistsError:
         raise BridgeError(
             "Entry already exists. Choose another port or remove the stale entry first."
         ) from None
-    with os.fdopen(fd, "wb") as out:
-        out.write(data)
+    return os.fdopen(fd, "wb")
+
+
+def store(path, value):
+    with create(path) as out:
+        out.write(value.encode())
+
+
+def _windows_server_reader(path, flags):
+    # The ordinary CRT reader omits FILE_SHARE_DELETE, which Windows requires
+    # while the Desktop adapter holds a delete-on-close handle.
+    import msvcrt
+
+    import win32file as fs
+
+    handle = fs.CreateFile(
+        path,
+        fs.GENERIC_READ,
+        fs.FILE_SHARE_READ | fs.FILE_SHARE_WRITE | fs.FILE_SHARE_DELETE,
+        None,
+        fs.OPEN_EXISTING,
+        fs.FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    fd = msvcrt.open_osfhandle(int(handle), flags)
+    handle.Detach()
+    return fd
 
 
 def read(path):
@@ -103,6 +126,9 @@ def read(path):
     except FileNotFoundError:
         return None
     try:
+        if os.name == "nt" and path.match("server-*.key"):
+            with open(path, encoding="utf-8-sig", opener=_windows_server_reader) as src:
+                return src.read().strip()
         return path.read_text(encoding="utf-8-sig").strip()
     except UnicodeDecodeError:
         raise BridgeError("Save the token file as UTF-8 text.") from None

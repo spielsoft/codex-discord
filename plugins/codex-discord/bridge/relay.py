@@ -10,7 +10,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import psutil
@@ -18,7 +18,7 @@ from websockets.exceptions import ConnectionClosedError
 from websockets.sync.client import connect, unix_connect
 
 from .codex import BridgeError
-from .storage import directory, read, store
+from .storage import create, directory, read, store
 
 LIMIT = 64 << 20
 
@@ -56,10 +56,30 @@ def forward(ws):
 
 
 @contextmanager
-def child_process(command):
-    child = subprocess.Popen(
-        command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL
-    )
+def child_process(command, *, key=None):
+    startup = handle = None
+    if key is not None:
+        import msvcrt
+
+        import win32api
+
+        # The server inherits a zero-access reference to the temporary file.
+        # Neither exit order nor a forced shutdown can orphan its capability.
+        me = win32api.GetCurrentProcess()
+        handle = win32api.DuplicateHandle(
+            me, msvcrt.get_osfhandle(key.fileno()), me, 0, True, 0
+        )
+        startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [int(handle)]})
+    try:
+        child = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            startupinfo=startup,
+        )
+    finally:
+        if handle is not None:
+            handle.Close()
     try:
         yield child
     finally:
@@ -117,13 +137,10 @@ def wait_for_listener(child, port):
 
 
 @contextmanager
-def loopback(command):
+def loopback_server(command, state, port):
     token = secrets.token_urlsafe(32)
-    with socket.socket() as reservation:
-        reservation.bind(("127.0.0.1", 0))
-        port = reservation.getsockname()[1]
     endpoint = f"ws://127.0.0.1:{port}"
-    path = directory() / f"server-{port}.key"
+    path = state / f"server-{port}.key"
     flags = [
         "--listen",
         endpoint,
@@ -132,21 +149,42 @@ def loopback(command):
         "--ws-token-sha256",
         hashlib.sha256(token.encode()).hexdigest(),
     ]
-    with child_process([*command, *flags]) as child:
+    with ExitStack() as stack:
+        key = (
+            stack.enter_context(create(path, temporary=True))
+            if os.name == "nt"
+            else None
+        )
+        child = stack.enter_context(child_process([*command, *flags], key=key))
         wait_for_listener(child, port)
-        store(path, token)
+        if key is None:
+            store(path, token)
+        else:
+            key.write(token.encode())
+            key.flush()
         try:
-            with connect(
-                endpoint,
-                additional_headers={"Authorization": "Bearer " + token},
-                proxy=None,
-                max_size=LIMIT,
-                close_timeout=2,
-            ) as ws:
-                yield ws
+            yield child, endpoint, token
         finally:
-            if read(path) == token:
+            if key is None and read(path) == token:
                 path.unlink()
+
+
+@contextmanager
+def loopback(command):
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    with (
+        loopback_server(command, directory(), port) as (_, endpoint, token),
+        connect(
+            endpoint,
+            additional_headers={"Authorization": "Bearer " + token},
+            proxy=None,
+            max_size=LIMIT,
+            close_timeout=2,
+        ) as ws,
+    ):
+        yield ws
 
 
 @contextmanager

@@ -148,6 +148,12 @@ def local_command(a, state):
     exe = codex_executable()
     path = state / f"server-{a.port}.key"
     if a.command == "serve":
+        if os.name == "nt":
+            from .relay import loopback_server, windows_job
+
+            windows_job()
+            with loopback_server([exe, "app-server"], state, a.port) as (child, _, _):
+                return child.wait()
         token = secrets.token_urlsafe(32)
         digest = hashlib.sha256(token.encode()).hexdigest()
         store(path, token)

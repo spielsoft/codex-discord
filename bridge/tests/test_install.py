@@ -152,11 +152,15 @@ class Installer(unittest.TestCase):
             patch.object(Path, "home", return_value=self.base),
             patch.dict(os.environ, PATH="", CODEX_DISCORD_CODEX=""),
             patch("bridge.__main__.subprocess.call", return_value=0) as run,
+            patch("bridge.relay.child_process") as launch,
+            patch("bridge.relay.windows_job"),
+            patch("bridge.relay.wait_for_listener"),
         ):
             env = setup.prepare(base, codex=first)
             with patch.object(sys, "prefix", str(env)):
                 local_command(parse(["serve"]), self.base)
-                self.assertEqual(run.call_args.args[0][0], str(first))
+                server = launch if os.name == "nt" else run
+                self.assertEqual(server.call_args.args[0][0], str(first))
                 setup.prepare(base, codex=second)
                 build.assert_called_once()
                 record = json.loads((base / "runtime.json").read_text())

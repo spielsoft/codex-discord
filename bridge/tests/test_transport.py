@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,32 +12,13 @@ from unittest.mock import AsyncMock, Mock, patch
 import psutil
 from bridge.codex import BridgeError, connected
 from bridge.runtime import probe
+from bridge.storage import read
 from websockets.asyncio.server import serve
 
 from bridge import relay
 
 
 class Listener(unittest.TestCase):
-    @unittest.skipUnless(sys.platform == "win32", "Windows job objects")
-    def test_force_closed_adapter_kills_its_child(self):
-        script = """
-import subprocess, sys, time
-from bridge.relay import windows_job
-windows_job()
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
-                         stdout=subprocess.DEVNULL)
-print(child.pid, flush=True)
-time.sleep(30)
-"""
-        with subprocess.Popen(
-            [sys.executable, "-B", "-c", script], stdout=subprocess.PIPE
-        ) as adapter:
-            try:
-                child = psutil.Process(int(adapter.stdout.readline()))
-            finally:
-                adapter.kill()
-            child.wait(timeout=5)
-
     def test_owned_listener_needs_no_banner(self):
         child = Mock(pid=12, stderr=None)
         child.poll.return_value = None
@@ -57,7 +37,8 @@ time.sleep(30)
     def test_other_listener_never_receives_a_capability(self):
         with (
             patch.object(relay, "child_process") as launch,
-            patch.object(relay, "directory", return_value=Path.cwd()),
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(relay, "directory", return_value=Path(tmp)),
             patch.object(psutil, "Process") as proc,
             patch.object(relay, "store") as save,
             patch.object(relay, "connect") as connect,
@@ -77,6 +58,60 @@ time.sleep(30)
 
 
 class Transport(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows adapter lifetime")
+    async def test_desktop_eof_and_forced_exit_remove_only_own_server_and_key(self):
+        adapter = """
+import sys
+from pathlib import Path
+from bridge import relay
+relay.directory = lambda: Path(sys.argv[1])
+relay.serve([sys.executable, "-B", "-c", sys.argv[2]])
+"""
+        server = """
+import os, sys
+from websockets.sync.server import serve
+def reply(ws):
+    for message in ws:
+        ws.send(str(os.getpid()))
+port = int(sys.argv[sys.argv.index("--listen") + 1].rsplit(":", 1)[1])
+with serve(reply, "127.0.0.1", port) as listener:
+    listener.serve_forever()
+"""
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        other = state / "server-1.key"
+        other.touch()
+        for force in (False, True):
+            with self.subTest(force=force):
+                child = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    adapter,
+                    state,
+                    server,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                )
+                try:
+                    child.stdin.write(b"hello\n")
+                    pid = await asyncio.wait_for(child.stdout.readline(), 20)
+                    listener = psutil.Process(int(pid))
+                    (key,) = set(state.iterdir()) - {other}
+                    self.assertTrue(read(key))
+                    if force:
+                        child.kill()
+                    else:
+                        child.stdin.close()
+                    await asyncio.wait_for(child.wait(), 10)
+                    if not force:
+                        self.assertEqual(child.returncode, 0)
+                    await asyncio.to_thread(listener.wait, timeout=5)
+                    self.assertEqual(list(state.iterdir()), [other])
+                finally:
+                    if child.returncode is None:
+                        child.kill()
+                        await child.wait()
+
     async def endpoint(self, handler):
         server = await self.enterAsyncContext(serve(handler, "127.0.0.1", 0))
         return f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"

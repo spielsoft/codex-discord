@@ -244,8 +244,13 @@ with reserve(root, 1, 3, "b", share_bot=True):
 
         with (
             patch("bridge.__main__.subprocess.call", side_effect=start),
+            patch("bridge.relay.child_process") as launch,
+            patch("bridge.relay.windows_job"),
+            patch("bridge.relay.wait_for_listener"),
             self.assertRaises(KeyboardInterrupt),
         ):
+            child = launch.return_value.__enter__.return_value
+            child.wait.side_effect = lambda: start(launch.call_args.args[0])
             local_command(parse(["serve"]), self.state)
         self.assertFalse(list(self.state.iterdir()))
 

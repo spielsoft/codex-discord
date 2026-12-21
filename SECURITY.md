@@ -22,12 +22,22 @@ membership and server administrators separately.
 
 ## Local trust boundary
 
-The operator must keep sandboxed commands from connecting to the shared
-server or modifying files the bridge trusts. The bridge depends on Codex
-and the OS to enforce this. A local key can be readable by the same user
-even in a sandbox, and a Unix socket has no separate bearer token. Do not
-use a sandbox that grants access to the endpoint or allows changes to the
-bridge, its state, or its socket directory.
+The bridge assumes a trusted local disk and OS account. Do not sync the
+state directory, forward ports or share credentials. Sandboxed commands
+must not be able to act as a client or change files the bridge trusts.
+A Unix socket has no separate bearer token, so the sandbox must block
+access to the socket itself. For authenticated loopback, never allow a
+sandbox to both reach the listener and read the credential. Keep bot
+credentials and manager records out of sandbox access too.
+
+**This boundary applies from the moment a shared server starts**, even
+without a bot or an active route. On Windows with CLI 0.178.0 and
+0.179.0-alpha.5.1 in the unelevated sandbox, both read-only and
+workspace-write commands reached a disposable loopback listener. Neither
+could read a marker in a private stand-in directory or write to sibling state, environment
+and socket directories. The disposable app server rejected an unauthenticated
+connection. These tests do not certify the permissions of an existing
+installation. See [the sandbox test](CONTRIBUTING.md) before sharing.
 
 At attach and on reported thread settings changes, the bridge requires
 read-only or workspace-write mode, approvals enabled and network access
@@ -72,16 +82,17 @@ loopback only. Treat control records like credentials: they allow registering
 and stopping routes. No Discord token is stored in those records. Never
 share the directory between computers or unrelated operating-system users.
 
-The optional Desktop launcher changes the transport for the whole server,
-not just the paired chat. Any client with access to that endpoint can act
-as a Codex client independently of the bot's channel restrictions. macOS
+The optional Desktop launcher changes the transport for the whole server.
+Clients with the Windows credential or access to the macOS socket can
+act independently of the bot's channel restrictions. macOS
 advertises a temporary socket path inside `~/.codex-discord-bridge` that
 Codex can link to the reserved directory above. Windows uses a
 random authenticated loopback port and a temporary key in the user state
 directory. The relay checks that its child or a descendant owns the listener
-before sending the key. Protect that directory's inherited permissions. Never forward
-these endpoints. If the adapter crashes, verify the server has stopped
-before removing any stale key. Use a dedicated trusted runtime, don't
+before sending the key. Windows removes each new Desktop or CLI `serve`
+key when the last handle closes, including after forced shutdown. The
+bridge never sweeps existing keys. Verify the server has stopped before
+removing any stale key. Use a dedicated trusted runtime, don't
 point the launcher at downloaded replacement binaries, and do not use it
 on production equipment. Reopening the normal app skips the adapter.
 
