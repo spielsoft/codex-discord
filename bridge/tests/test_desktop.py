@@ -1,6 +1,7 @@
 """Launch selection only. Never start a real desktop or modify its environment."""
 
 import os
+import struct
 import sys
 import tempfile
 import unittest
@@ -21,6 +22,12 @@ from bridge.desktop import (
 
 
 class Desktop(unittest.TestCase):
+    @staticmethod
+    def alias_data(app, family="OpenAI.Codex_2p2nqsd0c76g0", app_id="App"):
+        fields = [family, f"{family}!{app_id}", str(app), "0", ""]
+        payload = "\0".join(fields).encode("utf-16-le")
+        return struct.pack("<IH2xI", 0x8000001B, len(payload) + 4, 3) + payload
+
     @staticmethod
     def mac_process(pid, uid):
         process = Mock(pid=pid, info={"name": "ChatGPT"})
@@ -184,33 +191,35 @@ class Desktop(unittest.TestCase):
             ),
             patch.object(sys, "platform", "win32"),
             patch("bridge.desktop.subprocess.run") as query,
-            patch.object(
-                Path, "lstat", return_value=Mock(st_reparse_tag=0x8000001B)
-            ) as link,
+            patch("bridge.desktop._alias_data") as link,
+            patch("bridge.desktop._registered_package") as package,
+            patch("bridge.desktop._store_runtime") as runtime,
         ):
             for version in ("1", "2"):
-                root = base / ("OpenAI.Codex_" + version)
+                root = base / f"OpenAI.Codex_{version}.0.0.0_x64__2p2nqsd0c76g0"
                 app = root / "app/ChatGPT.exe"
                 bundle = root / "app/resources/codex.exe"
                 bundle.parent.mkdir(parents=True)
                 bundle.write_text(version)
-                query.return_value.stdout = str(root) + "\r\n"
+                link.return_value = self.alias_data(app)
+                package.return_value = root
                 cli = cache / ("build-" + version) / "codex.exe"
                 cli.parent.mkdir(parents=True)
                 for path in (app, cli):
-                    path.write_text("x")
+                    path.write_text(version)
                     path.chmod(0o755)
-                with self.assertRaisesRegex(BridgeError, "matches"):
-                    settings(None, None, adapter)
-                cli.write_text(version)
+                runtime.return_value = cli
                 gui, env = settings(None, None, adapter)
+                runtime.assert_called_with(bundle, cache)
                 self.assertEqual(gui, alias)
                 self.assertEqual(env[NATIVE], str(cli))
                 if version == "1":
                     old = app, cli
             self.assertEqual(settings(*old, adapter)[1][NATIVE], str(old[1]))
             self.assertEqual(settings(alias, cli, adapter)[0], alias)
-            link.side_effect = FileNotFoundError
+            query.assert_not_called()
+            link.return_value = None
+            query.return_value.stdout = str(root) + "\r\n"
             with self.assertRaisesRegex(BridgeError, "alias"):
                 settings(None, None, adapter)
             # Earlier Store packages predate the ChatGPT alias and CLI cache.
@@ -224,6 +233,37 @@ class Desktop(unittest.TestCase):
             gui, env = settings(None, None, adapter)
             self.assertEqual((gui, env[NATIVE]), (legacy, str(bundled)))
 
+    def test_store_rejects_spoofed_alias_before_selecting_a_runtime(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        app = base / "OpenAI.Codex_1.0.0.0_x64__2p2nqsd0c76g0/app/ChatGPT.exe"
+        app.parent.mkdir(parents=True)
+        app.touch()
+        alias = base / "Microsoft/WindowsApps/chatgpt-desktop.exe"
+        with (
+            patch.dict(os.environ, LOCALAPPDATA=str(base), clear=True),
+            patch.object(sys, "platform", "win32"),
+            patch("bridge.desktop._alias_data") as link,
+            patch(
+                "bridge.desktop._registered_package", return_value=app.parent.parent
+            ) as package,
+            patch("bridge.desktop._store_runtime") as runtime,
+        ):
+            root = app.parent.parent
+            for data, registered in (
+                (b"bad", root),
+                (self.alias_data(app)[:-2], root),
+                (self.alias_data(app, family="OpenAI.Codex_other"), root),
+                (self.alias_data(app, app_id="Other"), root),
+                (self.alias_data(app.with_name("Other.exe")), root),
+                (self.alias_data(app), base / "different"),
+            ):
+                link.return_value = data
+                package.return_value = registered
+                for args in ((None, None), (alias, base / "codex.exe")):
+                    with self.assertRaisesRegex(BridgeError, "alias"):
+                        settings(*args, base / "adapter.exe")
+            runtime.assert_not_called()
+
     def test_windows_gui_cannot_be_its_own_runtime(self):
         with (
             patch.dict(os.environ, {}, clear=True),
@@ -234,29 +274,41 @@ class Desktop(unittest.TestCase):
             settings(Path("Codex.exe"), Path("app/../Codex.exe"), Path("adapter.exe"))
 
     def test_windows_finds_current_user_after_inaccessible_or_exited_process(self):
+        base = Path.cwd()
+        alias = base / "Microsoft/WindowsApps/chatgpt-desktop.exe"
+        app = base / "old/app/ChatGPT.exe"
         denied, exited, own = [
             Mock(pid=pid, info={"name": "ChatGPT.exe"}) for pid in (10, 20, 30)
         ]
         denied.username.side_effect = psutil.AccessDenied(10)
         exited.username.side_effect = psutil.NoSuchProcess(20)
         own.username.return_value = "Lab\\Current"
+        own.exe.return_value = str(app)
         own.cmdline.return_value = ["ChatGPT.exe"]
         helper = Mock(pid=5, info={"name": "ChatGPT.exe"})
         helper.username.return_value = "Lab\\Current"
+        helper.exe.return_value = str(app)
         helper.cmdline.return_value = ["ChatGPT.exe", "--type=utility"]
         cli = Mock(pid=6, info={"name": "codex.exe"})
         cli.username.return_value = "Lab\\Current"
-        processes = [helper, cli, denied, exited]
+        unrelated = Mock(pid=7, info={"name": "ChatGPT.exe"})
+        unrelated.username.return_value = "Lab\\Current"
+        unrelated.exe.return_value = str(base / "other/ChatGPT.exe")
+        unrelated.cmdline.return_value = ["ChatGPT.exe"]
+        processes = [helper, cli, unrelated, denied, exited]
         with (
+            patch.dict(os.environ, LOCALAPPDATA=str(base)),
             patch.object(sys, "platform", "win32"),
+            patch("bridge.desktop._store_process", side_effect={5, 30}.__contains__),
             patch("bridge.desktop.psutil.Process") as current,
             patch("bridge.desktop.psutil.process_iter", return_value=processes),
         ):
             current.return_value.username.return_value = "LAB\\current"
-            self.assertIsNone(running_pid(Path("chatgpt-desktop.exe")))
+            self.assertIsNone(running_pid(alias))
+            self.assertIsNone(running_pid(app))
             processes.append(own)
-            self.assertEqual(running_pid(Path("chatgpt.exe")), 30)
-            self.assertEqual(running_pid(Path("chatgpt-desktop.exe")), 30)
+            self.assertEqual(running_pid(app), 30)
+            self.assertEqual(running_pid(alias), 30)
 
     def test_windows_codex_cli_does_not_block_desktop_with_same_name(self):
         app = Path("Desktop/Codex.exe").absolute()
@@ -279,7 +331,7 @@ class Desktop(unittest.TestCase):
         # No Desktop installation needed: the current interpreter is a known
         # live executable in the runner's account.
         current = psutil.Process()
-        pid = running_pid(Path(current.name()))
+        pid = running_pid(Path(current.exe()))
         self.assertIsNotNone(pid)
         self.assertEqual(
             psutil.Process(pid).username().casefold(), current.username().casefold()

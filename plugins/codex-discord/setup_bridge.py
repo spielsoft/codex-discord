@@ -80,7 +80,8 @@ for icon in ("launcher.icns", "launcher.ico"):
     if not (shortcut.ICONS / icon).is_file():
         sys.exit(f"Missing launcher icon: {icon}")
 if sys.platform == "win32":
-    import win32api, win32job, win32com.client
+    import win32api, win32file, win32job, win32com.client, winioctlcon
+    from codex_discord import windows_launcher, windows_helpers
 """
     try:
         subprocess.run(

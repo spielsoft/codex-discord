@@ -2,6 +2,54 @@
 param([string]$Local, [string]$App, [string]$Runtime, [switch]$NoDesktop)
 & {
     $ErrorActionPreference = 'Stop'
+    function Find-StoreRuntime([string]$Bundled) {
+        # The private environment does not exist yet. Bootstrap from the same
+        # verified set of binaries as bridge/windows_runtime.py.
+        Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility') -Scope Local
+        $resources = Split-Path -LiteralPath $Bundled
+        $names = 'codex.exe', 'codex-code-mode-host.exe', 'codex-command-runner.exe', 'codex-windows-sandbox-setup.exe'
+        $hashes = @{}
+        foreach ($name in $names) {
+            $hashes[$name] = (Get-FileHash -LiteralPath (Join-Path $resources $name) -Algorithm SHA256).Hash
+            if (!$hashes[$name]) { throw "Cannot verify the bundled $name." }
+        }
+        function Test-StoreBuild([string]$Folder) {
+            foreach ($name in $names) {
+                $item = Get-Item -LiteralPath (Join-Path $Folder $name) -ErrorAction SilentlyContinue
+                if (!$item -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+                if ((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash -ne $hashes[$name]) { return $false }
+            }
+            return $true
+        }
+        $cache = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\bin'
+        $base = Join-Path $env:USERPROFILE '.codex-discord'
+        $private = Join-Path $base 'runtimes'
+        foreach ($root in $cache, $private) {
+            foreach ($build in Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue) {
+                if ($build.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                if (Test-StoreBuild $build.FullName) { return (Join-Path $build.FullName 'codex.exe') }
+            }
+        }
+        foreach ($folder in $base, $private) {
+            $dir = [IO.Directory]::CreateDirectory($folder)
+            if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected redirected runtime directory.' }
+        }
+        $id = $hashes['codex.exe'].ToLowerInvariant() + '-' + [Guid]::NewGuid().ToString('N')
+        $target = Join-Path $private $id
+        $null = New-Item -ItemType Directory -Path $target
+        try {
+            foreach ($name in $names) {
+                [IO.File]::Copy((Join-Path $resources $name), (Join-Path $target $name))
+            }
+            if (!(Test-StoreBuild $target)) { throw 'Could not verify the private Codex runtime.' }
+            return (Join-Path $target 'codex.exe')
+        } catch {
+            # Only the newly allocated build, never an existing environment.
+            foreach ($name in $names) { [IO.File]::Delete((Join-Path $target $name)) }
+            [IO.Directory]::Delete($target, $false)
+            throw
+        }
+    }
     $source = 'https://github.com/SpielSoft/codex-discord.git'
     if ($Local) { $source = (Resolve-Path -LiteralPath $Local).ProviderPath }
 
@@ -13,7 +61,7 @@ param([string]$Local, [string]$App, [string]$Runtime, [switch]$NoDesktop)
     if (!$App -and !$Runtime -and (!$NoDesktop -or !$cli)) {
         # The Appx module can be discoverable but unusable in PowerShell Core.
         $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        $location = & $shell -NoProfile -NonInteractive -Command 'Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty InstallLocation'
+        $location = & $shell -NoProfile -NonInteractive -Command 'Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue | Where-Object PackageFamilyName -eq ''OpenAI.Codex_2p2nqsd0c76g0'' | Select-Object -First 1 -ExpandProperty InstallLocation'
         if ($location) {
             $base = Join-Path $location 'app'
             $bundled = Join-Path $base 'resources\codex.exe'
@@ -26,20 +74,7 @@ param([string]$Local, [string]$App, [string]$Runtime, [switch]$NoDesktop)
         }
     }
     if (!$cli -and $bundled -and (Test-Path -LiteralPath $bundled)) {
-        # The package is readable but Windows can deny direct execution.
-        # Load the native module even when a parent supplied another PSModulePath.
-        Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility') -Scope Local
-        $digest = (Get-FileHash -LiteralPath $bundled -Algorithm SHA256).Hash
-        $cache = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\bin'
-        foreach ($build in Get-ChildItem -LiteralPath $cache -Directory -ErrorAction SilentlyContinue) {
-            if ($build.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
-            $candidate = Get-Item -LiteralPath (Join-Path $build.FullName 'codex.exe') -ErrorAction SilentlyContinue
-            if (!$candidate -or $candidate.PSIsContainer -or ($candidate.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
-            if ($digest -and (Get-FileHash -LiteralPath $candidate.FullName -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash -eq $digest) {
-                $cli = $candidate.FullName
-                break
-            }
-        }
+        $cli = Find-StoreRuntime $bundled
     }
     if (!$cli) { throw 'Cannot find Codex. Set CODEX_DISCORD_CODEX to the absolute CLI path.' }
 

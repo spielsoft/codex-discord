@@ -1,8 +1,8 @@
 """Opt-in, single-launch Desktop integration. Never edit the app or user profile."""
 
 import argparse
-import hashlib
 import os
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -12,9 +12,11 @@ import psutil
 from .codex import BridgeError
 from .discovery import listener
 from .shortcut import configure_output
+from .windows_runtime import store_runtime as _store_runtime
 
 NATIVE = "CODEX_DISCORD_NATIVE_CLI"
 _STORE_ALIAS = Path("Microsoft/WindowsApps/chatgpt-desktop.exe")
+_STORE_FAMILY = "OpenAI.Codex_2p2nqsd0c76g0"
 _IO_REPARSE_TAG_APPEXECLINK = 0x8000001B
 
 
@@ -24,50 +26,110 @@ def executable(path):
     return path.resolve(strict=True)
 
 
-def _store_runtime(bundle, cache):
-    # Desktop keeps multiple builds. Directory names and timestamps don't
-    # establish which executable belongs to the current package.
+def _store_alias():
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    return local / _STORE_ALIAS if local.is_absolute() else None
+
+
+def _alias_data(alias):
+    import win32file as fs
+    import winerror
+    import winioctlcon
+
+    # Open the link itself. Resolving the executable can fail with WinError 1920.
     try:
-        with bundle.open("rb") as source:
-            size = os.fstat(source.fileno()).st_size
-            digest = hashlib.file_digest(source, "sha256").digest()
-    except OSError:
-        raise BridgeError(
-            "Cannot read the Store app's bundled Codex runtime."
-        ) from None
-    for candidate in cache.glob("*/codex.exe"):
+        handle = fs.CreateFile(
+            str(alias),
+            0,
+            fs.FILE_SHARE_READ | fs.FILE_SHARE_WRITE | fs.FILE_SHARE_DELETE,
+            None,
+            fs.OPEN_EXISTING,
+            fs.FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
         try:
-            if (
-                not candidate.is_file()
-                or candidate.stat().st_size != size
-                or candidate.resolve(strict=True) != candidate
-            ):
-                continue
-            with candidate.open("rb") as source:
-                if hashlib.file_digest(source, "sha256").digest() == digest:
-                    return candidate
-        except (OSError, RuntimeError):
-            continue
-    raise BridgeError(
-        "No cached runtime matches the installed Store app. "
-        "Open ChatGPT normally to provision its CLI, quit it and retry."
+            return fs.DeviceIoControl(
+                handle, winioctlcon.FSCTL_GET_REPARSE_POINT, None, 16384
+            )
+        finally:
+            handle.Close()
+    except fs.error as exc:
+        if exc.winerror in (
+            winerror.ERROR_FILE_NOT_FOUND,
+            winerror.ERROR_PATH_NOT_FOUND,
+        ):
+            return None
+        raise BridgeError("Cannot inspect the chatgpt-desktop.exe alias.") from None
+
+
+def _registered_package(full_name):
+    import ctypes
+
+    path = ctypes.create_unicode_buffer(32768)
+    length = ctypes.c_uint32(len(path))
+    status = ctypes.windll.kernel32.GetPackagePathByFullName(
+        full_name, ctypes.byref(length), path
     )
+    return Path(path.value) if status == 0 else None
+
+
+def _alias_target(alias):
+    data = _alias_data(alias)
+    if data is None:
+        return None
+    error = BridgeError(
+        "The chatgpt-desktop.exe alias does not identify the installed Codex app."
+    )
+    try:
+        # Version 3 AppExecLink stores the family, AUMID and executable as UTF-16.
+        tag, size, version = struct.unpack_from("<IH2xI", data)
+        family, app_id, target, *tail = data[12:].decode("utf-16-le").split("\0")
+    except (struct.error, ValueError):
+        raise error from None
+    app = Path(target)
+    package = app.parent.parent
+    # Package full name: name_version_architecture_resourceId_publisherId.
+    fields = package.name.split("_")
+    if (
+        tag != _IO_REPARSE_TAG_APPEXECLINK
+        or size != len(data) - 8
+        or version != 3
+        or tail not in ([""], ["0", ""])
+        or family != _STORE_FAMILY
+        or app_id != _STORE_FAMILY + "!App"
+        or not app.is_absolute()
+        or app != package / "app/ChatGPT.exe"
+        or len(fields) != 5
+        or f"{fields[0]}_{fields[-1]}" != family
+        or _registered_package(package.name) != package
+        or not app.is_file()
+    ):
+        raise error
+    return app
 
 
 def store_paths():
-    """Find this account's current Store package, never a CLI on PATH."""
+    """Prefer the registered alias, using Appx only for pre-ChatGPT packages."""
+    alias = _store_alias()
+    if alias:
+        app = _alias_target(alias)
+        if app is not None:
+            return alias, _store_runtime(
+                app.parent / "resources/codex.exe",
+                Path(os.environ["LOCALAPPDATA"]) / "OpenAI/Codex/bin",
+            )
     error = BridgeError(
-        "Cannot locate the installed Codex Store app and its runtime. "
-        "Rerun the installer, or supply both -App and -Runtime."
+        "Cannot locate the Codex Store app. Enable the chatgpt-desktop.exe alias "
+        "or supply both -App and -Runtime."
     )
     root = Path(os.environ.get("SystemRoot", ""))
-    local = Path(os.environ.get("LOCALAPPDATA", ""))
-    if not root.is_absolute() or not local.is_absolute():
+    if not root.is_absolute():
         raise error
     powershell = root / "System32/WindowsPowerShell/v1.0/powershell.exe"
     query = (
         "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
         "Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop | "
+        f"Where-Object PackageFamilyName -eq '{_STORE_FAMILY}' | "
         "Select-Object -First 1 -ExpandProperty InstallLocation"
     )
     try:
@@ -82,13 +144,11 @@ def store_paths():
     except (OSError, UnicodeError, subprocess.SubprocessError):
         raise error from None
     base = Path(result.stdout.strip()) / "app"
-    if not base.is_absolute():
+    if not base.is_absolute() or (base / "ChatGPT.exe").is_file():
         raise error
     bundle = base / "resources/codex.exe"
-    if (base / "ChatGPT.exe").is_file():
-        return local / _STORE_ALIAS, _store_runtime(bundle, local / "OpenAI/Codex/bin")
     if (base / "Codex.exe").is_file() and bundle.is_file():
-        return base / "Codex.exe", bundle
+        return executable(base / "Codex.exe"), bundle
     raise error
 
 
@@ -121,19 +181,12 @@ def settings(app, cli, entry):
     elif sys.platform == "win32":
         if app is None and cli is None:
             app, cli = store_paths()
-        if not app or not cli:
+        elif not app or not cli:
             raise BridgeError(
                 "Supply --app and --runtime from the installed desktop app."
             )
-        alias = Path(os.environ.get("LOCALAPPDATA", "")) / _STORE_ALIAS
-        if app.is_absolute() and app == alias:
-            # App execution links are activated by CreateProcess. Resolving
-            # them like ordinary files fails with ERROR_CANT_ACCESS_FILE.
-            try:
-                registered = app.lstat().st_reparse_tag == _IO_REPARSE_TAG_APPEXECLINK
-            except OSError:
-                registered = False
-            if not registered:
+        elif app == _store_alias():
+            if _alias_target(app) is None:
                 raise BridgeError("Enable the chatgpt-desktop.exe app execution alias.")
         else:
             app = executable(app)
@@ -145,11 +198,46 @@ def settings(app, cli, entry):
     return app, {"CODEX_CLI_PATH": str(adapter), NATIVE: str(native)}
 
 
+def _store_process(pid):
+    import ctypes
+
+    import win32api
+    import win32con
+    import winerror
+
+    # A still-running instance may belong to the previous Store version.
+    try:
+        handle = win32api.OpenProcess(
+            win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, pid
+        )
+    except win32api.error as exc:
+        if exc.winerror in (
+            winerror.ERROR_INVALID_PARAMETER,
+            winerror.ERROR_ACCESS_DENIED,
+        ):
+            return False
+        raise ctypes.WinError(exc.winerror) from None
+    try:
+        family = ctypes.create_unicode_buffer(256)
+        length = ctypes.c_uint32(len(family))
+        status = ctypes.windll.kernel32.GetPackageFamilyName(
+            ctypes.c_void_p(int(handle)), ctypes.byref(length), family
+        )
+    finally:
+        handle.Close()
+    if status == winerror.APPMODEL_ERROR_NO_PACKAGE:
+        return False
+    if status:
+        raise ctypes.WinError(status)
+    return family.value == _STORE_FAMILY
+
+
 def running_pid(app):
     """Only a Desktop instance owned by the launcher's account blocks startup."""
     mac = sys.platform == "darwin"
     name = "chatgpt" if mac else app.name.casefold()
-    if name == _STORE_ALIAS.name:
+    alias = not mac and app == _store_alias()
+    if alias:
         name = "chatgpt.exe"
     owner = os.getuid() if mac else psutil.Process().username().casefold()
     for process in psutil.process_iter(["name"]):
@@ -157,14 +245,15 @@ def running_pid(app):
             continue
         try:
             user = process.uids().real if mac else process.username().casefold()
-            # Windows Desktop and its bundled command-line client may both
-            # be called Codex.exe. Only the GUI executable blocks launch.
-            if not mac and name == "codex.exe" and Path(process.exe()) != app:
+            if user != owner:
+                continue
+            if alias:
+                if not _store_process(process.pid):
+                    continue
+            elif not mac and Path(process.exe()) != app:
                 continue
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             # Another login may be inaccessible, or the app may just have quit.
-            continue
-        if user != owner:
             continue
         if not mac and name in ("chatgpt.exe", "codex.exe"):
             # Electron uses the Desktop executable for its subprocesses too.
@@ -178,9 +267,22 @@ def running_pid(app):
     return None
 
 
-def launch():
+class _ShortcutParser(argparse.ArgumentParser):
+    def error(self, message):
+        # Unknown arguments may contain private values. Only show known flags.
+        for option in ("--app", "--runtime"):
+            if message.startswith(f"argument {option}:"):
+                raise BridgeError(f"The {option} option needs an executable path.")
+        raise BridgeError(
+            "Invalid shortcut arguments. Use --app and --runtime together or omit both."
+        )
+
+
+def launch(*, shortcut=False):
     configure_output()
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = (_ShortcutParser if shortcut else argparse.ArgumentParser)(
+        description=__doc__
+    )
     parser.add_argument(
         "--app", type=Path, help="ChatGPT.app or the Windows app executable"
     )
@@ -236,6 +338,8 @@ def launch():
         )
         return 0
     except BridgeError as exc:
+        if shortcut:
+            raise
         sys.exit(str(exc))
 
 
@@ -243,13 +347,22 @@ def gui():
     """Windows shortcuts have no console for startup diagnostics."""
     if sys.platform != "win32":
         return launch()
-    try:
-        return launch()
-    except (SystemExit, OSError, subprocess.CalledProcessError) as exc:
-        import ctypes
+    import ctypes
 
-        ctypes.windll.user32.MessageBoxW(None, str(exc), "ChatGPT with Discord", 0x30)
-        return 1
+    try:
+        return launch(shortcut=True)
+    except BridgeError as exc:
+        message = str(exc)
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 - GUI has no error stream
+        if isinstance(exc, SystemExit) and exc.code in (0, None):
+            return 0
+        message = (
+            "Could not start ChatGPT with Discord. Run codex-discord-desktop "
+            "--check from the installed bridge folder or rerun the installer."
+        )
+    # MB_ICONWARNING | MB_SETFOREGROUND
+    ctypes.windll.user32.MessageBoxW(None, message, "ChatGPT with Discord", 0x10030)
+    return 1
 
 
 def desktop_args(argv):
@@ -314,6 +427,12 @@ def runtime():
         args = desktop_args(sys.argv) if startup else None
         if args is None:
             if os.name == "nt":
+                from .windows_helpers import transient_helper
+
+                if transient_helper(sys.argv):
+                    from .relay import windows_job
+
+                    windows_job()
                 return subprocess.call([str(native), *sys.argv[1:]])
             os.execv(str(native), [str(native), *sys.argv[1:]])
         from .relay import serve
