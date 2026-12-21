@@ -64,9 +64,12 @@ before deciding which registration to keep.
   `--no-desktop` (PowerShell: `-NoDesktop`). For custom paths see the
   [pairing guide](plugins/codex-discord/skills/discord/references/bridge.md#optional-shared-desktop-launch-experimental).
 
-An automatically detected Windows Store shortcut looks up the current
-package on each launch. Explicit Desktop paths stay pinned. If shortcut
-setup fails after the bridge is verified, the CLI is ready; correct the
+The Windows Store shortcut starts ChatGPT through its registered
+`chatgpt-desktop.exe` alias. On each launch it checks the current package
+and selects a local CLI whose SHA-256 matches the bundled executable.
+If the cache is missing after an update, start ChatGPT normally once,
+quit it and retry. Explicit Desktop paths stay pinned. If shortcut
+setup fails after the bridge is verified, the CLI is ready. Correct the
 reported Desktop issue and rerun the installer to refresh the shortcut.
 
 Reload Codex when convenient. If Desktop uses a private server, save your

@@ -22,6 +22,7 @@ from bridge.discovery import listener, private_socket
 from bridge.runtime import pump, run_route
 from bridge.session import Route, Session
 from bridge.storage import store
+from websockets.exceptions import InvalidStatus
 
 
 class Output:
@@ -130,6 +131,9 @@ class ServerFixture(unittest.IsolatedAsyncioTestCase):
             "model_providers.fixture.request_max_retries": 0,
             "model_providers.fixture.stream_max_retries": 0,
             "features.shell_snapshot": False,
+            # Background marketplace clones can outlive a disposable server
+            # and keep the fixture directory locked on Windows.
+            "features.plugins": False,
             "analytics.enabled": False,
             "cli_auth_credentials_store": "file",
             "approval_policy": "on-request",
@@ -741,8 +745,14 @@ if sys.argv.pop(1) == 'tcp':
 desktop.runtime()
 """
         cli = [sys.executable, "-B", "-c", script, "tcp" if tcp else "unix"]
-        if not tcp and os.environ.get("BRIDGE_TEST_DESKTOP_RUNTIME"):
+        state = self.project
+        if (not tcp or os.name == "nt") and os.environ.get(
+            "BRIDGE_TEST_DESKTOP_RUNTIME"
+        ):
             cli = [os.environ["BRIDGE_TEST_DESKTOP_RUNTIME"]]
+            if os.name == "nt":
+                self.env["USERPROFILE"] = str(self.project)
+                state = self.project / ".codex-discord-bridge"
         else:
             self.env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2])
         child = await asyncio.create_subprocess_exec(
@@ -766,7 +776,9 @@ desktop.runtime()
                 await child.wait()
                 raise
             self.assertEqual(child.returncode, 0)
-            self.assertFalse(list(self.project.glob("server-*.key")))
+            if hasattr(self, "server"):
+                self.assertFalse(self.server.is_running())
+            self.assertFalse(list(state.glob("server-*.key")))
             if not tcp and hasattr(self, "endpoint"):
                 self.assertFalse(Path(self.endpoint[7:]).exists())
 
@@ -785,12 +797,17 @@ desktop.runtime()
             for p in psutil.Process(child.pid).children(recursive=True)
             if p.name().lower() in ("codex", "codex.exe") and listener(p.cmdline())
         ]
+        self.server = server
         self.endpoint = listener(server.cmdline())
         self.token = None
         if tcp:
             port = self.endpoint.rsplit(":", 1)[1]
-            self.token = (self.project / f"server-{port}.key").read_text()
+            self.token = (state / f"server-{port}.key").read_text()
             self.assertNotIn(self.token, server.cmdline())
+            with self.assertRaises(InvalidStatus) as rejected:
+                async with connected(self.endpoint, "invalid"):
+                    self.fail("Server accepted an invalid capability")
+            self.assertEqual(rejected.exception.response.status_code, 401)
         else:
             self.assertTrue(self.endpoint.startswith("unix:///"))
             # Match discovery: the advertised path may be a symlink to Codex's

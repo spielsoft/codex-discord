@@ -145,8 +145,14 @@ listener or share the private directory. Use a trusted computer only.
    ```
 
    Preserve `--local PATH` (first option) or `-Local PATH` for a local checkout.
-   Automatically discovered Store shortcuts resolve the current version at
-   launch. Explicit paths stay pinned; rerun setup if those files move.
+   For the ChatGPT Windows Store app, prefer automatic discovery. It needs
+   the registered `chatgpt-desktop.exe` app execution alias and a cached
+   `%LOCALAPPDATA%\OpenAI\Codex\bin\<build>\codex.exe` matching the current
+   package by SHA-256. If no copy matches, open ChatGPT normally once,
+   quit it and retry. Do not point either override into the protected
+   WindowsApps package directory. Explicit paths stay pinned. Rerun setup
+   if those files move. Older packages named `Codex.exe` keep their
+   original executable and bundled CLI paths.
 3. The installer checks paths and running Desktop processes for this
    account before creating the shortcut. To repeat that check, use
    `codex-discord-desktop --check` beside the verified bridge command,

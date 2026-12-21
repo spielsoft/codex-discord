@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,6 +19,26 @@ from bridge import relay
 
 
 class Listener(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows job objects")
+    def test_force_closed_adapter_kills_its_child(self):
+        script = """
+import subprocess, sys, time
+from bridge.relay import windows_job
+windows_job()
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                         stdout=subprocess.DEVNULL)
+print(child.pid, flush=True)
+time.sleep(30)
+"""
+        with subprocess.Popen(
+            [sys.executable, "-B", "-c", script], stdout=subprocess.PIPE
+        ) as adapter:
+            try:
+                child = psutil.Process(int(adapter.stdout.readline()))
+            finally:
+                adapter.kill()
+            child.wait(timeout=5)
+
     def test_owned_listener_needs_no_banner(self):
         child = Mock(pid=12, stderr=None)
         child.poll.return_value = None

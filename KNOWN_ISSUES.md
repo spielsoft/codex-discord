@@ -1,0 +1,1 @@
+On Windows with bundled CLI 0.179.0-alpha.5.1, the sandbox test requests approval with a fresh profile. Both an unelevated read-only probe and a live workspace-write session reached an inert loopback listener. Keep Discord disconnected unless the sandbox isolates the endpoint and private storage as described in [Security](SECURITY.md).

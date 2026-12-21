@@ -5,27 +5,42 @@ param([string]$Local, [string]$App, [string]$Runtime, [switch]$NoDesktop)
     $source = 'https://github.com/SpielSoft/codex-discord.git'
     if ($Local) { $source = (Resolve-Path -LiteralPath $Local).ProviderPath }
 
-    $bundled = $null
-    $store = $false
-    if (!$App -and !$Runtime -and (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue)) {
-        $package = Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($package) {
-            $base = Join-Path $package.InstallLocation 'app'
-            $bundled = Join-Path $base 'resources\codex.exe'
-            foreach ($name in 'ChatGPT.exe','Codex.exe') {
-                $exe = Join-Path $base $name
-                if (!$NoDesktop -and (Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $bundled)) {
-                    # The shortcut must not pin this version's WindowsApps directory.
-                    $store = $true
-                    break
-                }
-            }
-        }
-    }
     $cli = $env:CODEX_DISCORD_CODEX
     if (!$cli) { $cli = (Get-Command codex -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
     if (!$cli) { $cli = $Runtime }
-    if (!$cli -and $bundled -and (Test-Path -LiteralPath $bundled)) { $cli = $bundled }
+    $bundled = $null
+    $store = $false
+    if (!$App -and !$Runtime -and (!$NoDesktop -or !$cli)) {
+        # The Appx module can be discoverable but unusable in PowerShell Core.
+        $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $location = & $shell -NoProfile -NonInteractive -Command 'Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty InstallLocation'
+        if ($location) {
+            $base = Join-Path $location 'app'
+            $bundled = Join-Path $base 'resources\codex.exe'
+            if (!$cli -and !(Test-Path -LiteralPath (Join-Path $base 'ChatGPT.exe')) -and
+                (Test-Path -LiteralPath (Join-Path $base 'Codex.exe')) -and (Test-Path -LiteralPath $bundled)) {
+                $cli = $bundled
+            }
+            # Leave version selection to the launcher's Store preflight.
+            $store = !$NoDesktop
+        }
+    }
+    if (!$cli -and $bundled -and (Test-Path -LiteralPath $bundled)) {
+        # The package is readable but Windows can deny direct execution.
+        # Load the native module even when a parent supplied another PSModulePath.
+        Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility') -Scope Local
+        $digest = (Get-FileHash -LiteralPath $bundled -Algorithm SHA256).Hash
+        $cache = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\bin'
+        foreach ($build in Get-ChildItem -LiteralPath $cache -Directory -ErrorAction SilentlyContinue) {
+            if ($build.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $candidate = Get-Item -LiteralPath (Join-Path $build.FullName 'codex.exe') -ErrorAction SilentlyContinue
+            if (!$candidate -or $candidate.PSIsContainer -or ($candidate.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+            if ($digest -and (Get-FileHash -LiteralPath $candidate.FullName -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash -eq $digest) {
+                $cli = $candidate.FullName
+                break
+            }
+        }
+    }
     if (!$cli) { throw 'Cannot find Codex. Set CODEX_DISCORD_CODEX to the absolute CLI path.' }
 
     $root = Join-Path $env:USERPROFILE '.cache\codex-runtimes\codex-primary-runtime\dependencies\python'

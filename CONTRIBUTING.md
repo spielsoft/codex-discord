@@ -28,8 +28,8 @@ path of a native Codex executable and repeat the unittest command. It needs
 local socket access. The tests use disposable projects and local app servers
 with simulated model and Discord traffic. Set `BRIDGE_TEST_DESKTOP_RUNTIME`
 to the installed `codex-discord-runtime` executable to exercise that entry
-point in the Unix relay test. The relay tests substitute a pipe client for
-the Desktop GUI. The sandbox test runs harmless commands in both supported
+point in the Unix or Windows relay test. The relay tests substitute a pipe
+client for the Desktop GUI. The sandbox test runs harmless commands in both supported
 modes, against disposable local listeners and stand-in storage. Run from a
 checkout outside writable temporary roots so the stand-ins are not writable
 by the test thread.

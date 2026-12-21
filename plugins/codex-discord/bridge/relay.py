@@ -77,7 +77,8 @@ def windows_job():
     import win32api
     import win32job
 
-    job = win32job.CreateJobObject(None, None)
+    # pywin32 requires a string. Never share a kill-on-close job across launches.
+    job = win32job.CreateJobObject(None, "codex-discord-" + secrets.token_hex(16))
     kind = win32job.JobObjectExtendedLimitInformation
     info = win32job.QueryInformationJobObject(job, kind)
     info["BasicLimitInformation"]["LimitFlags"] |= (

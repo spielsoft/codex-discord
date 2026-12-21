@@ -1,6 +1,7 @@
 """Opt-in, single-launch Desktop integration. Never edit the app or user profile."""
 
 import argparse
+import hashlib
 import os
 import subprocess
 import sys
@@ -13,12 +14,44 @@ from .discovery import listener
 from .shortcut import configure_output
 
 NATIVE = "CODEX_DISCORD_NATIVE_CLI"
+_STORE_ALIAS = Path("Microsoft/WindowsApps/chatgpt-desktop.exe")
+_IO_REPARSE_TAG_APPEXECLINK = 0x8000001B
 
 
 def executable(path):
     if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
         raise BridgeError("Expected an absolute path to an installed executable.")
     return path.resolve(strict=True)
+
+
+def _store_runtime(bundle, cache):
+    # Desktop keeps multiple builds. Directory names and timestamps don't
+    # establish which executable belongs to the current package.
+    try:
+        with bundle.open("rb") as source:
+            size = os.fstat(source.fileno()).st_size
+            digest = hashlib.file_digest(source, "sha256").digest()
+    except OSError:
+        raise BridgeError(
+            "Cannot read the Store app's bundled Codex runtime."
+        ) from None
+    for candidate in cache.glob("*/codex.exe"):
+        try:
+            if (
+                not candidate.is_file()
+                or candidate.stat().st_size != size
+                or candidate.resolve(strict=True) != candidate
+            ):
+                continue
+            with candidate.open("rb") as source:
+                if hashlib.file_digest(source, "sha256").digest() == digest:
+                    return candidate
+        except (OSError, RuntimeError):
+            continue
+    raise BridgeError(
+        "No cached runtime matches the installed Store app. "
+        "Open ChatGPT normally to provision its CLI, quit it and retry."
+    )
 
 
 def store_paths():
@@ -28,7 +61,8 @@ def store_paths():
         "Rerun the installer, or supply both -App and -Runtime."
     )
     root = Path(os.environ.get("SystemRoot", ""))
-    if not root.is_absolute():
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    if not root.is_absolute() or not local.is_absolute():
         raise error
     powershell = root / "System32/WindowsPowerShell/v1.0/powershell.exe"
     query = (
@@ -48,11 +82,13 @@ def store_paths():
     except (OSError, UnicodeError, subprocess.SubprocessError):
         raise error from None
     base = Path(result.stdout.strip()) / "app"
-    cli = base / "resources/codex.exe"
-    if base.is_absolute() and cli.is_file():
-        for name in ("ChatGPT.exe", "Codex.exe"):
-            if (base / name).is_file():
-                return base / name, cli
+    if not base.is_absolute():
+        raise error
+    bundle = base / "resources/codex.exe"
+    if (base / "ChatGPT.exe").is_file():
+        return local / _STORE_ALIAS, _store_runtime(bundle, local / "OpenAI/Codex/bin")
+    if (base / "Codex.exe").is_file() and bundle.is_file():
+        return base / "Codex.exe", bundle
     raise error
 
 
@@ -89,7 +125,18 @@ def settings(app, cli, entry):
             raise BridgeError(
                 "Supply --app and --runtime from the installed desktop app."
             )
-        app = executable(app)
+        alias = Path(os.environ.get("LOCALAPPDATA", "")) / _STORE_ALIAS
+        if app.is_absolute() and app == alias:
+            # App execution links are activated by CreateProcess. Resolving
+            # them like ordinary files fails with ERROR_CANT_ACCESS_FILE.
+            try:
+                registered = app.lstat().st_reparse_tag == _IO_REPARSE_TAG_APPEXECLINK
+            except OSError:
+                registered = False
+            if not registered:
+                raise BridgeError("Enable the chatgpt-desktop.exe app execution alias.")
+        else:
+            app = executable(app)
     else:
         raise BridgeError("Desktop launch is available on macOS and Windows.")
     native, adapter = executable(cli), executable(entry)
@@ -102,6 +149,8 @@ def running_pid(app):
     """Only a Desktop instance owned by the launcher's account blocks startup."""
     mac = sys.platform == "darwin"
     name = "chatgpt" if mac else app.name.casefold()
+    if name == _STORE_ALIAS.name:
+        name = "chatgpt.exe"
     owner = os.getuid() if mac else psutil.Process().username().casefold()
     for process in psutil.process_iter(["name"]):
         if (process.info["name"] or "").casefold() != name:
@@ -115,8 +164,17 @@ def running_pid(app):
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             # Another login may be inaccessible, or the app may just have quit.
             continue
-        if user == owner:
-            return process.pid
+        if user != owner:
+            continue
+        if not mac and name in ("chatgpt.exe", "codex.exe"):
+            # Electron uses the Desktop executable for its subprocesses too.
+            # The main process can own the instance even with no window open.
+            try:
+                if any(arg.startswith("--type=") for arg in process.cmdline()[1:]):
+                    continue
+            except psutil.NoSuchProcess:
+                continue
+        return process.pid
     return None
 
 
@@ -157,6 +215,12 @@ def launch():
             print("No app launched or conversation attached.")
             return 0
         if running:
+            if sys.platform == "win32":
+                raise BridgeError(
+                    f"{running} Use Quit in the Desktop app or its system tray menu, "
+                    "then retry. Closing the window may leave Desktop running. "
+                    "Leave standalone Codex CLI sessions open."
+                )
             raise BridgeError(
                 f"{running} Quit this copy of ChatGPT before a shared launch."
             )
