@@ -60,8 +60,25 @@ fi
     return app
 
 
+def windows_launcher(base):
+    # The verified environment can change even on a CLI-only repair. Keep
+    # both files outside env-* so existing shortcuts follow runtime.json.
+    pythonw = Path(sys._base_executable).with_name("pythonw.exe")
+    if not pythonw.is_file():
+        raise RuntimeError("Windows shortcuts require a Python with pythonw.exe.")
+    launcher = Path(__file__).with_name("windows_launcher.py")
+    with tempfile.TemporaryDirectory(dir=base) as tmp:
+        for source in (launcher, ICONS / "launcher.ico"):
+            staged = Path(tmp) / source.name
+            shutil.copyfile(source, staged)
+            os.replace(staged, base / source.name)
+    return pythonw, subprocess.list2cmdline(
+        ["-I", "-S", "-B", str(base / launcher.name)]
+    )
+
+
 def windows_shortcut(
-    folder, scripts, options, *, location="Start menu", menu_args=None
+    folder, base, launcher, options, *, location="Start menu", menu_args=None
 ):
     from win32com.client import Dispatch
     from win32com.shell import shell, shellcon
@@ -76,23 +93,31 @@ def windows_shortcut(
     if info and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise RuntimeError(f"Not following a redirected shortcut: {target}")
     link = Dispatch("WScript.Shell").CreateShortcut(str(target))
-    gui = scripts / "codex-discord-gui.exe"
+    pythonw, prefix = launcher
+    old_args = None
     if info:
         old = Path(link.TargetPath)
-        previous = old.parent.parent.parent == scripts.parent.parent and old.match(
+        old_args = link.Arguments
+        if old.name.lower() == "pythonw.exe" and (
+            old_args == prefix or old_args.startswith(prefix + " ")
+        ):
+            old_args = old_args[len(prefix) :].lstrip()
+        elif old.parent.parent.parent != base or not old.match(
             "env-*/Scripts/codex-discord-gui.exe"
-        )
-        if link.Description != BUNDLE or (old != gui and not previous):
+        ):
+            raise RuntimeError(f"Not replacing an unrelated shortcut: {target}")
+        if link.Description != BUNDLE:
             raise RuntimeError(f"Not replacing an unrelated shortcut: {target}")
     else:
         link.WorkingDirectory = str(Path.home())
         link.Description = BUNDLE
-    old_args = link.Arguments if info else None
-    link.TargetPath = str(gui)
+    link.TargetPath = str(pythonw)
     # Update copies of the previous menu shortcut, but keep custom arguments.
+    args = old_args
     if location == "Start menu" or old_args is None or old_args == menu_args:
-        link.Arguments = subprocess.list2cmdline(options)
-    link.IconLocation = str(ICONS / "launcher.ico") + ",0"
+        args = subprocess.list2cmdline(options)
+    link.Arguments = prefix + (" " + args if args else "")
+    link.IconLocation = str(base / "launcher.ico") + ",0"
     link.Save()
     if location == "Taskbar":
         shell.SHChangeNotify(
@@ -126,6 +151,13 @@ def main():
         from pywintypes import com_error
         from win32com.shell import shell, shellcon
 
+        base = scripts.parent.parent
+        if not scripts.match("env-*/Scripts") or not (base / "runtime.json").is_file():
+            sys.exit("Install shortcuts from the private bridge environment.")
+        try:
+            launcher = windows_launcher(base)
+        except (OSError, RuntimeError) as exc:
+            sys.exit(f"Could not install Windows launcher: {exc}")
         menu_args = None
         for location, kind in (
             ("Start menu", shellcon.CSIDL_PROGRAMS),
@@ -141,7 +173,12 @@ def main():
                         "Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar"
                     )
                 shortcut, old_args = windows_shortcut(
-                    folder, scripts, options, location=location, menu_args=menu_args
+                    folder,
+                    base,
+                    launcher,
+                    options,
+                    location=location,
+                    menu_args=menu_args,
                 )
                 if location == "Start menu":
                     menu_args = old_args

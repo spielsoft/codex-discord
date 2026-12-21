@@ -21,6 +21,7 @@ codex-discord-runtime = "codex_discord.desktop:runtime"
 codex-discord-gui = "codex_discord.desktop:gui"
 
 [tool.setuptools]
+include-package-data = false
 packages = ["codex_discord"]
 package-dir = {codex_discord = "bridge"}
 

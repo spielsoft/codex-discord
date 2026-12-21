@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import venv
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -21,7 +22,7 @@ from bridge.codex import BridgeError
 from bridge.shortcut import ICONS, mac_shortcut, windows_shortcut
 from bridge.storage import store
 
-from bridge import REPO_ROOT, desktop, shortcut
+from bridge import REPO_ROOT, desktop, shortcut, windows_launcher
 
 PLUGIN = REPO_ROOT / "plugins/codex-discord"
 spec = importlib.util.spec_from_file_location(
@@ -327,16 +328,66 @@ class Installer(unittest.TestCase):
     def test_windows_shortcut(self):
         from win32com.client import Dispatch
 
+        launcher = shortcut.windows_launcher(self.base)
         options = ["--app", sys.executable, "--runtime", str(self.base / "codex.exe")]
-        dest, _ = windows_shortcut(self.base, self.base, options)
-        updated, _ = windows_shortcut(self.base, self.base, options)
+        dest, _ = windows_shortcut(self.base, self.base, launcher, options)
+        updated, _ = windows_shortcut(self.base, self.base, launcher, options)
         self.assertEqual(dest, updated)
         link = Dispatch("WScript.Shell").CreateShortcut(str(dest))
-        self.assertEqual(Path(link.TargetPath), self.base / "codex-discord-gui.exe")
-        self.assertEqual(link.Arguments, subprocess.list2cmdline(options))
+        self.assertEqual(
+            Path(link.TargetPath), Path(sys._base_executable).with_name("pythonw.exe")
+        )
+        args = ["-I", "-S", "-B", str(self.base / "windows_launcher.py")]
+        self.assertEqual(link.Arguments, subprocess.list2cmdline(args + options))
         icon, index = link.IconLocation.rsplit(",", 1)
-        self.assertEqual(Path(icon), ICONS / "launcher.ico")
+        self.assertEqual(Path(icon), self.base / "launcher.ico")
+        self.assertEqual(Path(icon).read_bytes(), (ICONS / "launcher.ico").read_bytes())
         self.assertEqual(int(index), 0)
+
+    @unittest.skipUnless(os.name == "nt", "Windows launcher")
+    def test_saved_shortcut_follows_private_environment_changes(self):
+        from win32com.client import Dispatch
+
+        marker = self.base / "ran.txt"
+        # Stand in for the GUI using a venv Python that records its own path.
+        code = "import sys; from pathlib import Path; Path(sys.argv[1]).write_text(sys.executable)"
+        options = ["-I", "-B", "-c", code, str(marker)]
+        launcher = shortcut.windows_launcher(self.base)
+        dest, _ = windows_shortcut(self.base, self.base, launcher, options)
+        link = Dispatch("WScript.Shell").CreateShortcut(str(dest))
+        for name in ("env-old", "env-new"):
+            env = self.base / name
+            venv.create(env)
+            gui = setup.binary(env, "codex-discord-gui")
+            shutil.copyfile(setup.binary(env, "pythonw"), gui)
+            record = {"environment": str(env), **setup.commands(env)}
+            setup.publish(self.base / "runtime.json", record)
+            subprocess.run(
+                subprocess.list2cmdline([link.TargetPath]) + " " + link.Arguments,
+                cwd=self.base,
+                timeout=10,
+                check=True,
+            )
+            self.assertEqual(Path(marker.read_text()).parent, gui.parent)
+
+        with (
+            patch.object(
+                windows_launcher, "__file__", str(self.base / "windows_launcher.py")
+            ),
+            patch.object(subprocess, "call") as call,
+        ):
+            for invalid in (
+                self.base.parent / "env-elsewhere",
+                self.base / "env-new/../env-old",
+                self.base / "env-old.",
+            ):
+                setup.publish(
+                    self.base / "runtime.json",
+                    {"environment": str(invalid), **setup.commands(invalid)},
+                )
+                with self.assertRaises(ValueError):
+                    windows_launcher.launch()
+            call.assert_not_called()
 
     @unittest.skipUnless(os.name == "nt", "Windows Shell Link")
     def test_windows_upgrade_refreshes_shortcuts_without_pinning(self):
@@ -369,6 +420,20 @@ class Installer(unittest.TestCase):
         second = self.base / "env-new/Scripts"
         with (
             patch.object(sys, "executable", str(first / "python.exe")),
+            self.assertRaisesRegex(SystemExit, "private bridge"),
+        ):
+            shortcut.main()
+        self.assertFalse((self.base / "windows_launcher.py").exists())
+        setup.publish(
+            self.base / "runtime.json",
+            {"environment": str(first.parent), **setup.commands(first.parent)},
+        )
+        prefix = subprocess.list2cmdline(
+            ["-I", "-S", "-B", str(self.base / "windows_launcher.py")]
+        )
+        pythonw = Path(sys._base_executable).with_name("pythonw.exe")
+        with (
+            patch.object(sys, "executable", str(first / "python.exe")),
             patch.object(
                 sys, "argv", ["shortcut", "--app", "old.exe", "--runtime", "codex.exe"]
             ),
@@ -377,20 +442,27 @@ class Installer(unittest.TestCase):
         self.assertTrue((programs / name).is_file())
         self.assertTrue((desktop / name).is_file())
         self.assertFalse((taskbar / name).exists())
-        shutil.copyfile(desktop / name, taskbar / name)
+        # A pin from an older installation points directly into the old environment.
+        ws = Dispatch("WScript.Shell")
+        old = ws.CreateShortcut(str(taskbar / name))
+        old.Description = shortcut.BUNDLE
+        old.TargetPath = str(first / "codex-discord-gui.exe")
+        old.Arguments = "--app old.exe --runtime codex.exe"
+        old.Save()
         self.enterContext(patch.object(sys, "executable", str(second / "python.exe")))
         options = ["--app", "new.exe", "--runtime", "codex.exe"]
         with patch.object(sys, "argv", ["shortcut", *options]):
             shortcut.main()
-        ws = Dispatch("WScript.Shell")
         for folder in (programs, desktop, taskbar):
             link = ws.CreateShortcut(str(folder / name))
-            self.assertEqual(Path(link.TargetPath), second / "codex-discord-gui.exe")
-            self.assertEqual(link.Arguments, subprocess.list2cmdline(options))
+            self.assertEqual(Path(link.TargetPath), pythonw)
+            self.assertEqual(
+                link.Arguments, prefix + " " + subprocess.list2cmdline(options)
+            )
 
         # A custom pin keeps its options even when the Desktop link is unrelated.
         pin = ws.CreateShortcut(str(taskbar / name))
-        pin.Arguments = "--app custom.exe --runtime codex.exe"
+        pin.Arguments = prefix + " --app custom.exe --runtime codex.exe"
         pin.Save()
         foreign = ws.CreateShortcut(str(desktop / name))
         foreign.Description = "other"
@@ -405,13 +477,15 @@ class Installer(unittest.TestCase):
         self.assertEqual((desktop / name).read_bytes(), original)
         refreshed = ws.CreateShortcut(str(taskbar / name))
         self.assertEqual(refreshed.Arguments, pin.Arguments)
-        self.assertEqual(Path(refreshed.TargetPath), first / "codex-discord-gui.exe")
+        self.assertEqual(Path(refreshed.TargetPath), pythonw)
 
         # A reassigned launcher can still carry the old description.
         pin.TargetPath = sys.executable
         pin.Save()
         with self.assertRaisesRegex(RuntimeError, "unrelated"):
-            windows_shortcut(taskbar, first, [], location="Taskbar")
+            windows_shortcut(
+                taskbar, self.base, (pythonw, prefix), [], location="Taskbar"
+            )
         shutil.copyfile(desktop / name, programs / name)
         with self.assertRaisesRegex(SystemExit, "Start menu"):
             shortcut.main()
