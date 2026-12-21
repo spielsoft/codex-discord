@@ -96,6 +96,18 @@ class Discovery(unittest.TestCase):
         ):
             discover(self.thread)
 
+    @unittest.skipUnless(os.name == "nt", "Windows CLI")
+    def test_private_daemon_explains_shared_cli_without_trying_another_server(self):
+        for address in (None, "unix://", "unix:///daemon.sock"):
+            with (
+                self.subTest(address=address),
+                patch("bridge.discovery.ancestor", return_value=(211, address)),
+                patch("bridge.__main__.connected") as connect,
+                self.assertRaisesRegex(BridgeError, "serve.*local --project"),
+            ):
+                main(["check"])
+            connect.assert_not_called()
+
     @unittest.skipIf(os.name == "nt", "Unix control socket only")
     def test_socket_resolved_to_one_private_endpoint(self):
         with (

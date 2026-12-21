@@ -43,6 +43,17 @@ Desktop and the bundled server over a private Unix socket on macOS or
 authenticated loopback on Windows. It does not make approval decisions.
 This uses an undocumented Desktop startup option; verify after app updates.
 
+Windows shortcuts run a small script next to `runtime.json` with the
+installer's windowless Python. The script validates the selected private
+environment before starting its GUI entry point. A Store launch reads the
+registered alias and checks the package identity, including for running
+instances from an earlier build. The CLI and helper files are verified
+together. The local `desktop-runtime.json` record caches verification
+metadata only. Discovery always supplies the executable paths.
+The adapter scopes Windows job cleanup to the shared server and known
+short-lived startup or foreground executor calls. Daemon commands and
+unrecognized helpers retain their normal lifetimes.
+
 ## Sharing a server
 
 - The first `run` holds a per-endpoint SQLite lock and hosts the manager.

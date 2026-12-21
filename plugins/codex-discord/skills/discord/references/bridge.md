@@ -146,10 +146,12 @@ listener or share the private directory. Use a trusted computer only.
 
    Preserve `--local PATH` (first option) or `-Local PATH` for a local checkout.
    For the ChatGPT Windows Store app, prefer automatic discovery. It needs
-   the registered `chatgpt-desktop.exe` app execution alias and a cached
-   `%LOCALAPPDATA%\OpenAI\Codex\bin\<build>\codex.exe` matching the current
-   package by SHA-256. If no copy matches, open ChatGPT normally once,
-   quit it and retry. Do not point either override into the protected
+   the registered `chatgpt-desktop.exe` app execution alias. The launcher
+   validates the package and checks the cached CLI and three Windows helpers
+   against the bundled files by SHA-256. If no build matches it provisions
+   a verified copy under `~/.codex-discord/runtimes`. If provisioning fails,
+   check disk space and let any Store update finish before retrying.
+   Do not point either override into the protected
    WindowsApps package directory. Explicit paths stay pinned. Rerun setup
    if those files move. Older packages named `Codex.exe` keep their
    original executable and bundled CLI paths.

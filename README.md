@@ -61,16 +61,22 @@ before deciding which registration to keep.
 - When supported Desktop paths are detected it adds **ChatGPT with Discord**
   to your macOS Applications folder or the Windows Start menu and Desktop.
   On Windows it also refreshes an existing bridge taskbar shortcut if found.
-  It never pins a new shortcut. The normal app stays unchanged.
+  It never pins a new shortcut. Windows shortcuts use the installer's
+  `pythonw.exe` and a small launcher beside `runtime.json` that follows
+  the current private environment. The normal app stays unchanged.
   Linux supports CLI sessions only. For CLI-only setup use
   `--no-desktop` (PowerShell: `-NoDesktop`). For custom paths see the
   [pairing guide](plugins/codex-discord/skills/discord/references/bridge.md#optional-shared-desktop-launch-experimental).
 
 The Windows Store shortcut starts ChatGPT through its registered
-`chatgpt-desktop.exe` alias. On each launch it checks the current package
-and selects a local CLI whose SHA-256 matches the bundled executable.
-If the cache is missing after an update, start ChatGPT normally once,
-quit it and retry. Explicit Desktop paths stay pinned. If shortcut
+`chatgpt-desktop.exe` alias. It verifies the registered Store package and
+matches the CLI and three Windows helpers against the bundled files using
+SHA-256. If Desktop's cache has no match after an update, the launcher
+creates a verified copy under `~/.codex-discord/runtimes`. The first
+launch can take a few seconds. Later launches reuse verification while
+the package path and file metadata are unchanged.
+
+Explicit Desktop paths stay pinned. If shortcut
 setup fails after the bridge is verified, the CLI is ready. Correct the
 reported Desktop issue and rerun the installer to refresh the shortcut.
 
@@ -90,6 +96,9 @@ or repair the environment and refresh the shortcut. A working, up-to-date
 environment is reused. A replacement is verified before switching. Previous
 environment directories are retained for running sessions; remove an old
 `env-*` directory only after checking it is inactive and no process uses it.
+On Windows replace custom copies of pre-upgrade shortcuts that still
+point directly into an old `env-*` directory. If you remove the Python
+installation used for setup, rerun the installer and refresh those copies.
 The installer never needs a Discord token. Bot credentials and message
 receipts live separately in `~/.codex-discord-bridge`.
 On Windows use the current bridge command for both Desktop and CLI

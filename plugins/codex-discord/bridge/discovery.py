@@ -57,7 +57,12 @@ def ancestor():
 
 def private_socket(path):
     if os.name == "nt":
-        raise BridgeError("Use a supported authenticated loopback server on Windows.")
+        raise BridgeError(
+            "The Windows bridge cannot join a private Unix socket. Leave this "
+            "chat open. For a new shared CLI session, run codex-discord serve "
+            'in one terminal and codex-discord local --project "PROJECT_PATH" '
+            "in another. Use the installed bridge command in both."
+        )
     with suppress(OSError, RuntimeError):
         if path.is_absolute():
             target = path.resolve(strict=True)
