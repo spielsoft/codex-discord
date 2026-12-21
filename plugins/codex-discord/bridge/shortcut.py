@@ -5,6 +5,7 @@ import os
 import plistlib
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -59,21 +60,45 @@ fi
     return app
 
 
-def windows_shortcut(folder, scripts, options):
+def windows_shortcut(
+    folder, scripts, options, *, location="Start menu", menu_args=None
+):
     from win32com.client import Dispatch
+    from win32com.shell import shell, shellcon
 
     target = folder / (NAME + ".lnk")
-    shell = Dispatch("WScript.Shell")
-    link = shell.CreateShortcut(str(target))
-    if target.exists() and link.Description != BUNDLE:
-        raise RuntimeError(f"Not replacing an unrelated shortcut: {target}")
-    link.TargetPath = str(scripts / "codex-discord-gui.exe")
-    link.Arguments = subprocess.list2cmdline(options)
-    link.WorkingDirectory = str(Path.home())
-    link.Description = BUNDLE
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        if location == "Taskbar":
+            return None, None
+        info = None
+    if info and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise RuntimeError(f"Not following a redirected shortcut: {target}")
+    link = Dispatch("WScript.Shell").CreateShortcut(str(target))
+    gui = scripts / "codex-discord-gui.exe"
+    if info:
+        old = Path(link.TargetPath)
+        previous = old.parent.parent.parent == scripts.parent.parent and old.match(
+            "env-*/Scripts/codex-discord-gui.exe"
+        )
+        if link.Description != BUNDLE or (old != gui and not previous):
+            raise RuntimeError(f"Not replacing an unrelated shortcut: {target}")
+    else:
+        link.WorkingDirectory = str(Path.home())
+        link.Description = BUNDLE
+    old_args = link.Arguments if info else None
+    link.TargetPath = str(gui)
+    # Update copies of the previous menu shortcut, but keep custom arguments.
+    if location == "Start menu" or old_args is None or old_args == menu_args:
+        link.Arguments = subprocess.list2cmdline(options)
     link.IconLocation = str(ICONS / "launcher.ico") + ",0"
     link.Save()
-    return target
+    if location == "Taskbar":
+        shell.SHChangeNotify(
+            shellcon.SHCNE_UPDATEITEM, shellcon.SHCNF_PATHW, str(target), None
+        )
+    return target, old_args
 
 
 def configure_output():
@@ -96,14 +121,38 @@ def main():
     scripts = Path(sys.executable).parent
     if sys.platform == "darwin":
         shortcut = mac_shortcut(Path.home() / "Applications", scripts, options)
+        print(f"Shortcut: {shortcut}")
     elif sys.platform == "win32":
+        from pywintypes import com_error
         from win32com.shell import shell, shellcon
 
-        programs = shell.SHGetFolderPath(0, shellcon.CSIDL_PROGRAMS, None, 0)
-        shortcut = windows_shortcut(Path(programs), scripts, options)
+        menu_args = None
+        for location, kind in (
+            ("Start menu", shellcon.CSIDL_PROGRAMS),
+            ("Desktop", shellcon.CSIDL_DESKTOPDIRECTORY),
+            ("Taskbar", shellcon.CSIDL_APPDATA),
+        ):
+            try:
+                folder = Path(shell.SHGetFolderPath(0, kind, None, 0))
+                if not folder.is_absolute():
+                    raise RuntimeError("Windows did not return a shortcut directory.")
+                if location == "Taskbar":
+                    folder /= (
+                        "Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar"
+                    )
+                shortcut, old_args = windows_shortcut(
+                    folder, scripts, options, location=location, menu_args=menu_args
+                )
+                if location == "Start menu":
+                    menu_args = old_args
+                if shortcut:
+                    print(f"Shortcut: {shortcut}")
+            except (OSError, RuntimeError, com_error) as exc:
+                if location == "Start menu":
+                    sys.exit(f"Could not install Start menu shortcut: {exc}")
+                print(f"Skipped {location} shortcut: {exc}", file=sys.stderr)
     else:
         sys.exit("Desktop launch is only available on macOS and Windows.")
-    print(f"Shortcut: {shortcut}")
 
 
 if __name__ == "__main__":

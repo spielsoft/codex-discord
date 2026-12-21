@@ -7,6 +7,7 @@ import json
 import os
 import plistlib
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -323,14 +324,93 @@ class Installer(unittest.TestCase):
         from win32com.client import Dispatch
 
         options = ["--app", sys.executable, "--runtime", str(self.base / "codex.exe")]
-        dest = windows_shortcut(self.base, self.base, options)
-        self.assertEqual(dest, windows_shortcut(self.base, self.base, options))
+        dest, _ = windows_shortcut(self.base, self.base, options)
+        updated, _ = windows_shortcut(self.base, self.base, options)
+        self.assertEqual(dest, updated)
         link = Dispatch("WScript.Shell").CreateShortcut(str(dest))
         self.assertEqual(Path(link.TargetPath), self.base / "codex-discord-gui.exe")
         self.assertEqual(link.Arguments, subprocess.list2cmdline(options))
         icon, index = link.IconLocation.rsplit(",", 1)
         self.assertEqual(Path(icon), ICONS / "launcher.ico")
         self.assertEqual(int(index), 0)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Shell Link")
+    def test_windows_upgrade_refreshes_shortcuts_without_pinning(self):
+        from win32com.client import Dispatch
+        from win32com.shell import shell, shellcon
+
+        programs = self.base / "Programs"
+        desktop = self.base / "Redirected Desktop"
+        taskbar = (
+            self.base / "Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar"
+        )
+        for folder in (programs, desktop, taskbar):
+            folder.mkdir(parents=True)
+        folders = {
+            shellcon.CSIDL_PROGRAMS: str(programs),
+            shellcon.CSIDL_DESKTOPDIRECTORY: str(desktop),
+            shellcon.CSIDL_APPDATA: str(self.base),
+        }
+        self.enterContext(
+            patch.object(
+                shell,
+                "SHGetFolderPath",
+                side_effect=lambda _, key, *_rest: folders[key],
+            )
+        )
+        self.enterContext(patch.object(sys, "argv", ["shortcut"]))
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        name = "ChatGPT with Discord.lnk"
+        first = self.base / "env-old/Scripts"
+        second = self.base / "env-new/Scripts"
+        with (
+            patch.object(sys, "executable", str(first / "python.exe")),
+            patch.object(
+                sys, "argv", ["shortcut", "--app", "old.exe", "--runtime", "codex.exe"]
+            ),
+        ):
+            shortcut.main()
+        self.assertTrue((programs / name).is_file())
+        self.assertTrue((desktop / name).is_file())
+        self.assertFalse((taskbar / name).exists())
+        shutil.copyfile(desktop / name, taskbar / name)
+        self.enterContext(patch.object(sys, "executable", str(second / "python.exe")))
+        options = ["--app", "new.exe", "--runtime", "codex.exe"]
+        with patch.object(sys, "argv", ["shortcut", *options]):
+            shortcut.main()
+        ws = Dispatch("WScript.Shell")
+        for folder in (programs, desktop, taskbar):
+            link = ws.CreateShortcut(str(folder / name))
+            self.assertEqual(Path(link.TargetPath), second / "codex-discord-gui.exe")
+            self.assertEqual(link.Arguments, subprocess.list2cmdline(options))
+
+        # A custom pin keeps its options even when the Desktop link is unrelated.
+        pin = ws.CreateShortcut(str(taskbar / name))
+        pin.Arguments = "--app custom.exe --runtime codex.exe"
+        pin.Save()
+        foreign = ws.CreateShortcut(str(desktop / name))
+        foreign.Description = "other"
+        foreign.Save()
+        original = (desktop / name).read_bytes()
+        with (
+            patch.object(sys, "executable", str(first / "python.exe")),
+            contextlib.redirect_stderr(io.StringIO()) as warning,
+        ):
+            shortcut.main()
+        self.assertIn(str(desktop), warning.getvalue())
+        self.assertEqual((desktop / name).read_bytes(), original)
+        refreshed = ws.CreateShortcut(str(taskbar / name))
+        self.assertEqual(refreshed.Arguments, pin.Arguments)
+        self.assertEqual(Path(refreshed.TargetPath), first / "codex-discord-gui.exe")
+
+        # A reassigned launcher can still carry the old description.
+        pin.TargetPath = sys.executable
+        pin.Save()
+        with self.assertRaisesRegex(RuntimeError, "unrelated"):
+            windows_shortcut(taskbar, first, [], location="Taskbar")
+        shutil.copyfile(desktop / name, programs / name)
+        with self.assertRaisesRegex(SystemExit, "Start menu"):
+            shortcut.main()
 
     def bootstrap(self, *, app=None, **env):
         # Never call a real Codex install. Its JSON response names a disposable
