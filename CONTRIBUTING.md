@@ -17,8 +17,8 @@ git diff --check
 The default suite needs no Discord credentials or Codex installation. It
 uses temporary files, pipes and local sockets to test manager registration,
 authentication, the Codex protocol and the relay. Allow loopback access.
-CI runs it on macOS, Windows and Linux and checks the packaged launcher
-on Windows. Set `BRIDGE_TEST_INSTALL=1` to include the CI packaging test:
+CI runs it on macOS, Windows and Linux, checks the packaged launcher
+on Windows and runs both Ruff checks. Set `BRIDGE_TEST_INSTALL=1` to include the CI packaging test:
 it builds, reuses and repairs disposable virtual environments using pip.
 Supply a local wheelhouse with `PIP_FIND_LINKS` and `PIP_NO_INDEX=1` for
 offline testing. Native installer tests substitute a temporary Codex CLI.
@@ -33,6 +33,20 @@ client for the Desktop GUI. The sandbox test runs harmless commands in both supp
 modes, against disposable local listeners and stand-in storage. Run from a
 checkout outside writable temporary roots so the stand-ins are not writable
 by the test thread.
+
+The [Codex protocol workflow](.github/workflows/protocol.yml) runs the
+integration suite on all three platforms on manual dispatch. Choose an
+exact published CLI version with native npm packages for each platform.
+It installs the packaged relay and needs no Discord or model credentials.
+Use it when evaluating a new CLI. It cannot verify Desktop's runtime
+override or replace the manual Store launch check.
+
+On Windows the test uses a fresh, unelevated profile. It reports whether
+the sandbox can read a disposable marker, reach an inert listener or write
+to sibling directories. A project write must work only in workspace-write
+mode. If Windows allows loopback, the marker must be unreadable and the
+test server must reject anonymous connections. Unix still requires blocked
+TCP and Unix socket connections. No real state files are inspected.
 
 When preparing a release, keep the plugin manifest, launcher metadata and
 Codex client version in sync. Install from the intended marketplace and

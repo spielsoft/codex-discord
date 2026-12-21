@@ -1,0 +1,63 @@
+name: Codex protocol
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published Codex CLI version
+        required: true
+        default: "0.178.0"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  protocol:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: python -m pip install ./plugins/codex-discord
+      - name: Select the native CLI and installed relay
+        shell: python {0}
+        env:
+          CLI_VERSION: ${{ inputs.version }}
+        run: |
+          import os, re, shutil, subprocess
+          from pathlib import Path
+
+          version = os.environ["CLI_VERSION"]
+          if not re.fullmatch(r"\d+\.\d+\.\d+(?:-alpha(?:\.\d+)+)?", version):
+              raise SystemExit("Supply an exact release or alpha version.")
+          platform = subprocess.check_output(
+              ["node", "-p", "process.platform + '-' + process.arch"], text=True
+          ).strip()
+          root = Path(os.environ["RUNNER_TEMP"]) / "native-cli"
+          subprocess.run([
+              shutil.which("npm"), "install", "--prefix", str(root), "--ignore-scripts",
+              "--no-audit", "--no-fund", f"@openai/codex@{version}-{platform}"
+          ], check=True)
+          name = "codex.exe" if os.name == "nt" else "codex"
+          cli, = (p for p in root.rglob(name) if p.is_file())
+          subprocess.run([cli, "--version"], check=True)
+          relay = shutil.which("codex-discord-runtime")
+          if not relay:
+              raise SystemExit("Missing installed Desktop adapter.")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print(f"BRIDGE_TEST_CODEX={cli}", file=env)
+              print(f"BRIDGE_TEST_DESKTOP_RUNTIME={relay}", file=env)
+      - name: Exercise the app server with simulated model and Discord traffic
+        run: python -B -m unittest -v bridge.tests.test_live_server
