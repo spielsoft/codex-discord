@@ -8,6 +8,7 @@ from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock
 
 from bridge.codex import BridgeError, Codex, socket
+from bridge.decisions import Choice, Review
 from bridge.discord_io import Binding, Card, DiscordDisconnected, Gateway
 from bridge.runtime import pump
 from bridge.session import COMMAND, Route, Session, claim, prompt
@@ -120,6 +121,7 @@ class Routing(unittest.IsolatedAsyncioTestCase):
             self.addAsyncCleanup(client.close)
             bot = client.channels[channel] = Binding(client, 1, channel)
             bot.route = Route(1, channel, 3, thread, Path.cwd(), True)
+            bot.verify = AsyncMock(return_value=3)
             bot.inbox = asyncio.Queue()
             bot.target = Obj(
                 send=AsyncMock(return_value=Obj(id=100 + channel, edit=AsyncMock()))
@@ -160,12 +162,12 @@ class Routing(unittest.IsolatedAsyncioTestCase):
             response=AsyncMock(),
             followup=AsyncMock(),
         )
-        await first.cards[0].approve.callback(click)
-        first.server.answer.assert_not_awaited()
+        await first.cards[0].children[0].callback(click)
+        first.server.respond.assert_not_awaited()
         first.failed.set()
         await first.clear_all("Stopped")
-        await second.cards[0].approve.callback(click)
-        second.server.answer.assert_awaited_once_with(0, "accept")
+        await second.cards[0].children[0].callback(click)
+        second.server.respond.assert_awaited_once_with(0, {"decision": "accept"})
         await second.clear_all("Resolved")
         await second.output.on_message(message(channel=4, id=10))
         await second.submit(second.output.inbox.get_nowait())
@@ -221,23 +223,24 @@ class Routing(unittest.IsolatedAsyncioTestCase):
 
     async def test_duplicate_and_stale_decision(self):
         self.session.active = "turn"
-        card = Obj(sent=False, close=AsyncMock())
+        card = Obj(sent=False, closed=False, close=AsyncMock())
         self.out.card.return_value = card
         await self.session.event(self.request)
         await self.session.event(self.request)
         self.out.card.assert_awaited_once()
-        text, decide, deny = self.out.card.await_args.args
+        text, decide, review = self.out.card.await_args.args
         self.assertIn("git fetch", text)
-        self.assertEqual(deny, "cancel")
+        allow, deny = review.choices
+        self.assertEqual(deny.result, {"decision": "cancel"})
         await self.session.submit(message(content="yes"))
         self.server.call.assert_not_awaited()
-        self.server.answer.assert_not_awaited()
+        self.server.respond.assert_not_awaited()
         self.assertFalse(await decide(card, "acceptForSession"))
         self.assertFalse(await decide(card, "decline"))
-        self.assertFalse(await decide(Obj(sent=False), "accept"))
-        self.assertTrue(await decide(card, "accept"))
-        self.assertFalse(await decide(card, "cancel"))
-        self.server.answer.assert_awaited_once_with(0, "accept")
+        self.assertFalse(await decide(Obj(sent=False), allow))
+        self.assertTrue(await decide(card, allow))
+        self.assertFalse(await decide(card, deny))
+        self.server.respond.assert_awaited_once_with(0, {"decision": "accept"})
         await self.session.event(
             {
                 "method": "serverRequest/resolved",
@@ -245,36 +248,35 @@ class Routing(unittest.IsolatedAsyncioTestCase):
             }
         )
         card.close.assert_awaited_once()
-        self.assertFalse(await decide(card, "accept"))
+        self.assertFalse(await decide(card, allow))
 
     async def test_revoke_before_first_discord_edit(self):
         self.session.active = "turn"
-        first = Obj(sent=False, close=AsyncMock())
-        second = Obj(sent=False, close=AsyncMock())
+        first = Obj(sent=False, closed=False, close=AsyncMock())
+        second = Obj(sent=False, closed=False, close=AsyncMock())
         self.out.card.side_effect = [first, second]
         await self.session.event(self.request)
         await self.session.event({**self.request, "id": 2})
         decide = self.out.card.await_args.args[1]
+        allow = self.out.card.await_args.args[2].choices[0]
         self.session.failed.set()
-        self.assertFalse(await decide(second, "accept"))
+        self.assertFalse(await decide(second, allow))
         self.session.failed.clear()
 
         async def edit(status):
-            self.assertFalse(await decide(second, "accept"))
+            self.assertFalse(await decide(second, allow))
 
         first.close.side_effect = edit
         await self.session.clear_all("Stopped")
-        self.server.answer.assert_not_awaited()
+        self.server.respond.assert_not_awaited()
 
     async def test_local_only_requests(self):
         fields = self.request["params"]
         for change in (
-            {"command": "x" * 1700},
             {"command": "TOKEN=abc"},
             {"command": "GH_TOKEN=example git fetch"},
             {"command": "tool --api-key example"},
             {"command": "MY_PASSWORD=example"},
-            {"command": r"echo \`x\`"},
             {"environmentId": "remote"},
             {"additionalPermissions": {"network": True}},
             {"availableDecisions": ["acceptForSession", "cancel"]},
@@ -290,7 +292,13 @@ class Routing(unittest.IsolatedAsyncioTestCase):
 
     async def test_button_identity_binding(self):
         decide = AsyncMock(return_value=True)
-        card = Card(self.route, "request", decide, "cancel")
+        review = Review(
+            (
+                Choice("Allow once", {"decision": "accept"}),
+                Choice("Cancel turn", {"decision": "cancel"}),
+            )
+        )
+        card = Card(self.route, "request", decide, review)
         card.message = Obj(id=21, edit=AsyncMock())
 
         def action(**overrides):
@@ -314,17 +322,22 @@ class Routing(unittest.IsolatedAsyncioTestCase):
             await card.choose(attempt, "accept")
             attempt.response.send_message.assert_awaited_once()
         decide.assert_not_awaited()
-        await card.decline.callback(action())
-        decide.assert_awaited_once_with(card, "cancel")
+        await card.children[1].callback(action())
+        decide.assert_awaited_once_with(card, review.choices[1])
         await card.close("Resolved")
-        await card.approve.callback(action())
+        await card.children[0].callback(action())
         self.assertEqual(decide.await_count, 1)
         card.message.edit.assert_awaited_once_with(
             content="request\n**Resolved**", view=None
         )
 
     async def test_expiration(self):
-        card = Card(self.route, "test", AsyncMock(), "decline")
+        card = Card(
+            self.route,
+            "test",
+            AsyncMock(),
+            Review((Choice("Decline", {"decision": "decline"}),)),
+        )
         card.message = Obj(id=21, edit=AsyncMock())
         await card.on_timeout()
         self.assertTrue(card.closed)

@@ -1,6 +1,6 @@
 {
   "name": "codex-discord",
-  "version": "0.10.3",
+  "version": "0.11.0",
   "description": "Pair live Codex conversations with private Discord channels using one bridge per app server.",
   "author": {
     "name": "SpielSoft",
@@ -22,7 +22,7 @@
   "interface": {
     "displayName": "Codex Discord",
     "shortDescription": "Chat with a Codex agent from Discord.",
-    "longDescription": "Pair one private text channel with a running Codex thread on a shared app server. Mirror messages and final replies, see permission prompts, and optionally decide eligible commands once.",
+    "longDescription": "Pair one private text channel with a running Codex thread on a shared app server. Mirror messages and final replies, and optionally let the owner review commands, file changes, permissions, questions and MCP requests.",
     "developerName": "SpielSoft",
     "category": "Communication",
     "capabilities": [

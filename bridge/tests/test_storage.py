@@ -234,25 +234,36 @@ with reserve(root, 1, 3, "b", share_bot=True):
 
     @patch("bridge.__main__.shutil.which", return_value="codex")
     def test_server_secret_lifetime(self, which):
-        def start(args):
+        def start(args, **kwargs):
             token = read(self.state / "server-46137.key")
             self.assertTrue(token)
             self.assertNotIn(token, args)
-            self.assertIn("--ws-token-sha256", args)
+            if "--remote" in args:
+                self.assertEqual(kwargs["env"][LOCAL_ENV], token)
+            else:
+                self.assertIn("--ws-token-sha256", args)
             self.assertIn("ws://127.0.0.1:46137", args)
             raise KeyboardInterrupt
 
-        with (
-            patch("bridge.__main__.subprocess.call", side_effect=start),
-            patch("bridge.relay.child_process") as launch,
-            patch("bridge.relay.windows_job"),
-            patch("bridge.relay.wait_for_listener"),
-            self.assertRaises(KeyboardInterrupt),
-        ):
-            child = launch.return_value.__enter__.return_value
-            child.wait.side_effect = lambda: start(launch.call_args.args[0])
-            local_command(parse(["serve"]), self.state)
-        self.assertFalse(list(self.state.iterdir()))
+        commands = [["serve"]]
+        if os.name == "nt":
+            commands.append(["local", "--start-server", "--project", str(self.state)])
+        for argv in commands:
+            with (
+                self.subTest(command=argv[0]),
+                patch("bridge.__main__.subprocess.call", side_effect=start) as run,
+                patch("bridge.relay.child_process") as launch,
+                patch("bridge.relay.windows_job"),
+                patch("bridge.relay.wait_for_listener"),
+            ):
+                child = launch.return_value.__enter__.return_value
+                child.wait.side_effect = lambda: start(launch.call_args.args[0])
+                with self.assertRaises(KeyboardInterrupt):
+                    local_command(parse(argv), self.state)
+                if argv[0] == "local":
+                    self.assertIn("--remote", run.call_args.args[0])
+                    launch.return_value.__exit__.assert_called_once()
+                self.assertFalse(list(self.state.iterdir()))
 
     @patch("bridge.__main__.shutil.which", return_value="codex")
     def test_cli_resume_no_shell_or_secret_in_argv(self, which):

@@ -169,7 +169,12 @@ class Installer(unittest.TestCase):
                 store(self.base / "server-46137.key", "fixture")
                 args = parse(["local", "--project", str(self.base)])
                 local_command(args, self.base)
-                self.assertEqual(run.call_args.args[0][0], str(second))
+                command = run.call_args.args[0]
+                self.assertEqual(command[0], str(second))
+                if os.name == "nt":
+                    self.assertEqual(
+                        command[command.index("--cd") + 1], str(args.project)
+                    )
                 os.environ["CODEX_DISCORD_CODEX"] = str(first)
                 local_command(args, self.base)
                 self.assertEqual(run.call_args.args[0][0], str(first))

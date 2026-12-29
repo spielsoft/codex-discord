@@ -36,9 +36,23 @@ class Output:
     async def say(self, text):
         await self.answers.put(text)
 
-    async def card(self, text, decide, deny):
+    async def card(self, text, decide, review):
+        deny = next(
+            (
+                c
+                for c in review.choices
+                if c.result.get("decision") in ("decline", "cancel")
+            ),
+            None,
+        )
         card = SimpleNamespace(
-            text=text, decide=decide, sent=False, close=self.resolved.put, deny=deny
+            text=text,
+            decide=decide,
+            review=review,
+            sent=False,
+            closed=False,
+            close=self.resolved.put,
+            deny=deny,
         )
         await self.cards.put(card)
         return card
@@ -59,7 +73,7 @@ class ServerFixture(unittest.IsolatedAsyncioTestCase):
             ),
             0,
         )
-        await r.readexactly(length)
+        payload = await r.readexactly(length)
         if b"/responses " not in header.splitlines()[0]:
             w.write(
                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -67,12 +81,22 @@ class ServerFixture(unittest.IsolatedAsyncioTestCase):
         else:
             self.count += 1
             n = self.count
+            if n == 2 and self.tool != "exec_command":
+                # Check the result Codex delivered back to the fixture model.
+                self.tool_outputs = [
+                    item["output"]
+                    for item in json.loads(payload)["input"]
+                    if item.get("call_id") == "call_1"
+                    and item["type"] == "function_call_output"
+                ]
             item = {
                 "type": "function_call",
-                "name": "exec_command",
+                "name": self.tool,
                 "call_id": f"call_{n}",
                 "arguments": json.dumps(self.command),
             }
+            if self.tool == "sample":
+                item["namespace"] = "mcp__fixture"
             if n % 2 == 0:
                 item = {
                     "type": "message",
@@ -111,6 +135,7 @@ class ServerFixture(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.count = 0
+        self.tool = "exec_command"
         self.command = {
             "cmd": "echo fixture",
             "login": False,
@@ -280,6 +305,17 @@ class LiveServer(ServerFixture):
             self.env.update(
                 USERPROFILE=str(home), LOCALAPPDATA=str(home), CODEX_HOME=str(home)
             )
+        if self._testMethodName in ("test_mcp_form", "test_mcp_url"):
+            mode = self._testMethodName.removeprefix("test_mcp_")
+            fixture = Path(__file__).with_name("mcp_fixture.py").resolve()
+            for key, value in {
+                "command": sys.executable,
+                "args": ["-I", "-u", str(fixture), mode],
+                "required": True,
+            }.items():
+                self.args.extend(
+                    ["-c", f"mcp_servers.fixture.{key}=" + json.dumps(value)]
+                )
         self.token = secrets.token_urlsafe(32)
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
@@ -321,9 +357,12 @@ class LiveServer(ServerFixture):
         else:
             self.fail("No listener")
 
-    async def idle_thread(self):
+    async def idle_thread(self, **settings):
         info = await self.local.call(
-            "thread/start", cwd=str(self.project), approvalPolicy="on-request"
+            "thread/start",
+            cwd=str(self.project),
+            approvalPolicy="on-request",
+            **settings,
         )
         tid = info["thread"]["id"]
         self.count = -1
@@ -688,7 +727,7 @@ runpy.run_module('bridge',run_name='__main__')
         # message dispatcher, shared socket, approval resolution and final delivery.
         async with asyncio.timeout(15):
             tid = await self.idle_thread()
-            route = Route(1, 2, 3, tid, self.project, True)
+            route = Route(1, 2, 3, tid, self.project, True, True)
             client = Gateway(4, state=self.project)
             await client.on_ready()
             gateway = client.channels[2] = Binding(client, 1, 2)
@@ -704,6 +743,7 @@ runpy.run_module('bridge',run_name='__main__')
                 return msg
 
             gateway.target = SimpleNamespace(send=send)
+            gateway.verify = AsyncMock(return_value=3)
             ready = asyncio.Event()
             task = asyncio.create_task(
                 run_route(
@@ -737,7 +777,10 @@ runpy.run_module('bridge',run_name='__main__')
                     response=AsyncMock(),
                     followup=AsyncMock(),
                 )
-                await view.decline.callback(interaction)
+                negative = next(
+                    b for b in view.children if b.label in ("Decline", "Cancel turn")
+                )
+                await negative.callback(interaction)
                 self.assertIsNone((await edited.get())["view"])
                 self.assertTrue(view.closed)
                 result = await sent.get()
@@ -767,6 +810,185 @@ runpy.run_module('bridge',run_name='__main__')
 
     async def test_shared_turn_and_approval(self):
         await self.shared_turn_and_approval()
+
+    async def extended_review(self, method, **turn):
+        tid = await self.idle_thread(config={"features.request_permissions_tool": True})
+        second, _ = await self.enterAsyncContext(connected(self.endpoint, self.token))
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        self.output = Output()
+        self.session = Session(
+            Route(1, 2, 3, tid, self.project, True, True),
+            second,
+            self.output,
+            db,
+            asyncio.Event(),
+        )
+        self.session.active = await second.attach(tid, self.project)
+        await self.local.call(
+            "turn/start", threadId=tid, input=[{"type": "text", "text": "test"}], **turn
+        )
+        while self.output.cards.empty():
+            event = await second.events.get()
+            if event["method"] == "turn/completed":
+                self.fail(f"No request for {self.tool}")
+            if "id" in event:
+                self.assertEqual(event["method"], method)
+            await self.session.event(event)
+        card = await self.output.cards.get()
+        self.assertIsNotNone(card.decide, card.text)
+        return card
+
+    async def finish_review(self, card, answer):
+        self.assertTrue(await card.decide(card, answer))
+        self.assertFalse(await card.decide(card, answer))
+        while True:
+            event = await self.session.server.events.get()
+            await self.session.event(event)
+            if event["method"] == "turn/completed":
+                break
+        self.assertEqual(self.output.resolved.get_nowait(), "Resolved in Codex")
+        self.assertFalse(self.session.pending)
+        self.assertEqual(self.output.answers.get_nowait(), "**Local user**\ntest")
+        self.assertEqual(self.output.answers.get_nowait(), "answer-2")
+        self.assertEqual(self.count, 2)
+
+    async def mcp_review(self):
+        self.tool = "sample"
+        self.command = {}
+        return await self.extended_review("mcpServer/elicitation/request")
+
+    def mcp_result(self):
+        (output,) = self.tool_outputs
+        return json.loads(output[-1]["text"])
+
+    async def test_mcp_form(self):
+        async with asyncio.timeout(20):
+            card = await self.mcp_review()
+            self.assertEqual(card.review.form.fields[0].key, "count")
+            await self.finish_review(card, {"count": "4"})
+            self.assertEqual(
+                self.mcp_result(), {"action": "accept", "content": {"count": 4}}
+            )
+
+    async def test_mcp_url(self):
+        async with asyncio.timeout(20):
+            card = await self.mcp_review()
+            self.assertIn("https://example.org/", card.text)
+            decline = next(
+                c for c in card.review.choices if c.result["action"] == "decline"
+            )
+            await self.finish_review(card, decline)
+            self.assertEqual(self.mcp_result(), {"action": "decline"})
+
+    async def test_user_input(self):
+        self.tool = "request_user_input"
+        self.command = {
+            "questions": [
+                {
+                    "id": "colour",
+                    "header": "Colour",
+                    "question": "Choose a colour",
+                    "options": [
+                        {"label": "Blue", "description": "Cool"},
+                        {"label": "Red", "description": "Warm"},
+                    ],
+                }
+            ]
+        }
+        async with asyncio.timeout(15):
+            card = await self.extended_review(
+                "item/tool/requestUserInput",
+                collaborationMode={
+                    "mode": "plan",
+                    "settings": {
+                        "model": "gpt-5.4",
+                        "reasoning_effort": None,
+                        "developer_instructions": None,
+                    },
+                },
+            )
+            self.assertEqual(card.review.form.fields[0].key, "colour")
+            await self.finish_review(card, {"colour": "Blue"})
+            (output,) = self.tool_outputs
+            self.assertEqual(
+                json.loads(output), {"answers": {"colour": {"answers": ["Blue"]}}}
+            )
+
+    async def test_permissions(self):
+        self.tool = "request_permissions"
+        self.command = {
+            "reason": "Offline fixture",
+            "permissions": {"network": {"enabled": True}},
+        }
+        async with asyncio.timeout(15):
+            card = await self.extended_review("item/permissions/requestApproval")
+            self.assertTrue(
+                any(
+                    c.confirm
+                    and c.result["permissions"].get("network", {}).get("enabled")
+                    for c in card.review.choices
+                )
+            )
+            deny = next(c for c in card.review.choices if c.result["permissions"] == {})
+            await self.finish_review(card, deny)
+            (output,) = self.tool_outputs
+            result = json.loads(output)
+            self.assertEqual(result["scope"], "turn")
+            self.assertFalse(any(result["permissions"].values()))
+
+    async def test_read_grant(self):
+        self.tool = "request_permissions"
+        path = str(self.project / "read-only-test")
+        self.command = {
+            "reason": "Read fixture",
+            "permissions": {"file_system": {"read": [path]}},
+        }
+        async with asyncio.timeout(15):
+            card = await self.extended_review("item/permissions/requestApproval")
+            grant = next(
+                c for c in card.review.choices if c.result.get("strictAutoReview")
+            )
+            await self.finish_review(card, grant)
+            (output,) = self.tool_outputs
+            result = json.loads(output)
+            self.assertEqual(result["scope"], "turn")
+            self.assertIs(result["strict_auto_review"], True)
+            self.assertFalse(result["permissions"].get("network"))
+            fs = result["permissions"]["file_system"]
+            self.assertEqual(fs["read"], [path])
+            self.assertFalse(fs.get("write"))
+
+    async def file_review(self):
+        # The fixture model lacks a standalone apply_patch tool. Codex detects
+        # this syntax and routes the edit through file-change approval.
+        self.command = {
+            "cmd": "apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: demo.txt\n+fixture\n*** End Patch\nPATCH",
+            "login": False,
+        }
+        async with asyncio.timeout(15):
+            card = await self.extended_review("item/fileChange/requestApproval")
+            self.assertIn("demo.txt", card.text)
+            self.assertIn("fixture", card.text)
+            self.assertIn(
+                {"decision": "accept"}, [c.result for c in card.review.choices]
+            )
+            return card
+
+    async def test_file_change(self):
+        async with asyncio.timeout(20):
+            card = await self.file_review()
+            await self.finish_review(card, card.deny)
+            self.assertFalse((self.project / "demo.txt").exists())
+
+    async def test_accept_file_change_once(self):
+        async with asyncio.timeout(20):
+            card = await self.file_review()
+            once = next(
+                c for c in card.review.choices if c.result == {"decision": "accept"}
+            )
+            await self.finish_review(card, once)
+            self.assertEqual((self.project / "demo.txt").read_text().strip(), "fixture")
 
 
 class CliServer(ServerFixture):

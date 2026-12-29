@@ -73,7 +73,12 @@ if sys.prefix == sys.base_prefix or Path(sys.prefix).resolve() != Path(sys.argv[
     sys.exit("Expected the bridge's private virtual environment.")
 import aiohttp, discord, psutil, websockets
 from codex_discord.codex import CLIENT_VERSION
-from codex_discord import desktop, relay, shortcut
+from codex_discord import desktop, relay, shortcut, approval_forms, approval_options, approval_ui
+from codex_discord.__main__ import parse
+mode = parse(["run", "--project", sys.argv[1], "--thread", "00000000-0000-0000-0000-000000000001",
+              "--bot", "1", "--guild", "2", "--channel", "3", "--user", "4", "--all-approvals"])
+if not mode.all_approvals or mode.approvals:
+    sys.exit("Bridge version mismatch.")
 if CLIENT_VERSION != sys.argv[2]:
     sys.exit("Bridge version mismatch.")
 for icon in ("launcher.icns", "launcher.ico"):

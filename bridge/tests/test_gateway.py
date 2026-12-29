@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import aiohttp
 import discord
 from bridge.codex import BridgeError
+from bridge.decisions import Choice, Review
 from bridge.discord_io import Binding, Card, Gateway
 from bridge.hub import guarded
 from bridge.runtime import pump, run_route
@@ -181,7 +182,13 @@ class Safety(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(started.wait(), 1)
         await gateway.on_disconnect()
         decide = AsyncMock()
-        card = Card(route, "decision", decide, "decline", binding)
+        card = Card(
+            route,
+            "decision",
+            decide,
+            Review((Choice("Decline", {"decision": "decline"}),)),
+            binding,
+        )
         card.message = Obj(id=1)
         click = Obj(
             message=card.message,
@@ -286,7 +293,12 @@ class Safety(unittest.IsolatedAsyncioTestCase):
         gateway = Gateway(5, state=Path.cwd())
         self.addAsyncCleanup(gateway.close)
         gateway.http.request = AsyncMock(side_effect=aiohttp.ServerDisconnectedError())
-        card = Card(None, "request", AsyncMock(), "decline")
+        card = Card(
+            None,
+            "request",
+            AsyncMock(),
+            Review((Choice("Decline", {"decision": "decline"}),)),
+        )
         card.message = gateway.get_partial_messageable(15).get_partial_message(12)
         with self.assertLogs("bridge.discord_io", level="WARNING"):
             await card.close("Stopped")

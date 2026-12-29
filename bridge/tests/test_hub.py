@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import discord
 from bridge.__main__ import parse
-from bridge.codex import BridgeError
+from bridge.codex import BridgeError, CodexDisconnected
 from bridge.control import election
 from bridge.hub import Hub
 from bridge.session import Session
@@ -254,6 +254,29 @@ class Sharing(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.logins, [1, 1])
         self.assertEqual(set(self.hub.links[1].bot.channels), {10, 20})
         self.assertFalse(previous.channels)
+
+    async def test_codex_disconnect_rechecks_same_route_and_approval_mode(self):
+        attempts = []
+
+        async def disconnect(binding, route, endpoint, bearer, state, started):
+            attempts.append((route, endpoint))
+            started()
+            if len(attempts) == 1:
+                raise CodexDisconnected("fixture")
+
+        args = self.args(10)
+        args.all_approvals = True
+        with (
+            patch("bridge.hub.run_route", disconnect),
+            patch("bridge.hub.asyncio.sleep") as sleep,
+        ):
+            await self.hub.attach(args, "fake")
+            await asyncio.wait_for(self.hub.idle.wait(), 2)
+        sleep.assert_awaited_once_with(2)
+        first, second = attempts
+        self.assertEqual(first, second)
+        self.assertTrue(second[0].extended and second[0].approvals)
+        self.assertEqual(len(self.verified), 2)
 
     async def test_successful_reconnect_resets_budget(self):
         async def intermittent(binding, route, endpoint, bearer, state, started):

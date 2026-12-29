@@ -22,8 +22,8 @@ def reserve(directory, bot, channel, thread, *, share_bot=False):
             if key is None:
                 continue  # A probe uses Discord but has no Codex thread.
             path = directory / f"{kind}-{key}.lock"
-            db = stack.enter_context(closing(sqlite3.connect(path, timeout=0)))
             try:
+                db = stack.enter_context(closing(sqlite3.connect(path, timeout=0)))
                 if kind == "bot" and share_bot:
                     # BEGIN alone is deferred. A read holds a shared lock until
                     # close; it cannot coexist with a dedicated bot's EXCLUSIVE.
@@ -31,7 +31,15 @@ def reserve(directory, bot, channel, thread, *, share_bot=False):
                     db.execute("SELECT count(*) FROM sqlite_schema").fetchone()
                 else:
                     db.execute("BEGIN EXCLUSIVE")
-            except sqlite3.OperationalError as exc:
+            except sqlite3.Error as exc:
+                if getattr(exc, "sqlite_errorcode", None) not in (
+                    sqlite3.SQLITE_BUSY,
+                    sqlite3.SQLITE_LOCKED,
+                ):
+                    raise BridgeError(
+                        f"Cannot open the local {kind} lock. Check free space and "
+                        "write access to .codex-discord-bridge."
+                    ) from None
                 if kind == "bot":
                     raise BridgeError(
                         "Bot in use. Choose another bot or start all routes "
@@ -59,13 +67,19 @@ def identify_delay(directory, bot):
 
 def directory(*, create=True):
     path = Path.home() / ".codex-discord-bridge"
-    if path.resolve().is_relative_to(REPO_ROOT):
-        raise BridgeError("Refusing to store bridge state in the repository.")
-    if create:
-        path.mkdir(mode=0o700, exist_ok=True)
-    elif not path.exists():
-        return path
-    check(path, directory=True)
+    try:
+        if path.resolve().is_relative_to(REPO_ROOT):
+            raise BridgeError("Refusing to store bridge state in the repository.")
+        if create:
+            path.mkdir(mode=0o700, exist_ok=True)
+        elif not path.exists():
+            return path
+        check(path, directory=True)
+    except OSError:
+        raise BridgeError(
+            "Cannot access .codex-discord-bridge in your home directory. "
+            "Check that it is a private folder writable by this account."
+        ) from None
     return path
 
 
@@ -134,14 +148,73 @@ def read(path):
         raise BridgeError("Save the token file as UTF-8 text.") from None
 
 
-def prompt():
-    if not sys.stdin.isatty():
+def read_bot_token(path):
+    try:
+        return read(path)
+    except OSError:
         raise BridgeError(
-            "No stored bot token. Run probe --remember in an interactive console first."
-        )
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", getpass.GetPassWarning)
-        token = getpass.getpass("Discord bot token (hidden): ").strip()
+            "Cannot read the bot token file. Check the path and this account's access."
+        ) from None
+
+
+def save_bot_token(path, token):
+    try:
+        store(path, token)
+    except BridgeError:
+        raise BridgeError(
+            "Probe succeeded but a bot token file already exists. "
+            "It was left unchanged."
+        ) from None
+    except OSError:
+        raise BridgeError(
+            "Probe succeeded but saving the bot token failed. Check free space, "
+            "write access and any incomplete bot token file before retrying."
+        ) from None
+
+
+def check_bot_token(token):
+    # Catch paste mistakes before IPC or login. Discord validates the token itself.
     if not token:
-        raise BridgeError("No token provided.")
+        raise BridgeError(
+            "No bot token entered. Use your terminal's Paste command at the "
+            "hidden prompt, then press Enter."
+        )
+    if "\x16" in token:
+        raise BridgeError(
+            "Received a Ctrl+V control character. Use the terminal's Paste "
+            "command at the hidden prompt, then press Enter."
+        )
+    if (
+        not token.isascii()
+        or not token.isprintable()
+        or any(char in token for char in " '\"`")
+    ):
+        raise BridgeError(
+            "Use only the raw Discord bot token on one line, without quotes, "
+            "spaces or the Bot prefix."
+        )
+
+
+def prompt():
+    try:
+        if sys.stdin is None or not sys.stdin.isatty():
+            raise BridgeError(
+                "No interactive console for hidden token entry. Run the command "
+                "in a local terminal or supply a private --token-file."
+            )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            token = getpass.getpass(
+                "Discord bot token (hidden, paste then press Enter): "
+            ).strip()
+    except EOFError:
+        raise BridgeError(
+            "Token entry ended before submission. Retry in an interactive terminal."
+        ) from None
+    except (getpass.GetPassWarning, OSError, ValueError):
+        raise BridgeError(
+            "Cannot read hidden input safely. Retry in an interactive local "
+            "terminal or supply a private --token-file."
+        ) from None
+    check_bot_token(token)
     return token

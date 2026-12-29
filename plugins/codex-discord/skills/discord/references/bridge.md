@@ -1,8 +1,8 @@
 # Give one Codex conversation its own Discord channel
 
 The plugin runs on the agent's computer. A separate bridge process connects
-the local Codex session to Discord. Start in a private project without
-credentials or equipment. Never paste a token into chat.
+the local Codex session to Discord. Test in a private project with disposable
+data and no hardware. Never paste a token into chat.
 
 1. [Choose the conversation and sender](#1-check-the-target-before-touching-discord).
 2. [Prepare Python and verify the live server](#2-prepare-the-runtime-on-the-agents-computer).
@@ -26,6 +26,10 @@ credentials or equipment. Never paste a token into chat.
 - For **another agent**, always choose a new private text channel and a
   different thread. Check that no other machine runs that route and no
   unrelated integration relays the chat. Leave other integrations alone.
+- For **supervised remote experiments**, agree who supervises the run, who
+  can intervene locally and what to do if communications fail. Keep interlocks
+  and an emergency stop independent of Discord and Codex. A lost connection
+  or stopped route can leave an instrument running.
 
 ### Choose the sender
 
@@ -130,7 +134,7 @@ listener or share the private directory. Use a trusted computer only.
 
 1. Ask whether the operator wants a single shared launch. Let existing work
    finish first. Don't close Desktop, enable remote control or change
-   another integration. Use a project without equipment.
+   another integration. Use a hardware-free test project for verification.
 2. Find **ChatGPT with Discord** in the user's Applications folder on macOS.
    On Windows check the Start menu and Desktop. If missing, ask to rerun
    the same installer without the CLI-only option. For a nonstandard macOS location use
@@ -320,10 +324,16 @@ move the socket, change its permissions or substitute a different server.
 If the sandbox blocks a local check, use a narrowly approved check or
 the operator's terminal. Do not enable networking for the conversation.
 
-For a fresh setup use three local terminals. The server should
-listen on loopback only. If the conversation is already loaded on a verified
-server, skip to step 3. For a new CLI server the default port is 46137;
-to change it, pass the same `--port PORT` to `serve`, `local` and `check`.
+If the conversation is already loaded on a verified server, skip to step 3.
+On Windows, add `--start-server` to the `local` command in step 2 to start a
+new server and interactive CLI in one terminal. The authenticated
+server runs in the background until this CLI exits. Closing it disconnects
+every route on that server. Check the new thread as described in step 2.
+
+To keep the server running independently, use two terminals as described
+below. Use a separate terminal for the Discord relay. For a new CLI
+server the default port is 46137. To change it, pass the same `--port PORT`
+to `serve`, `local` and `check`.
 
 1. For a new server only, use the same CLI as `serve` and `local`: the
    absolute `CODEX_DISCORD_CODEX` override, otherwise the `codex` path in
@@ -332,11 +342,12 @@ to change it, pass the same `--port PORT` to `serve`, `local` and `check`.
    for `CODEX_CLI` below. Confirm sign-in and check `CODEX_CLI app-server --help`
    and `CODEX_CLI --help` for `--ws-auth`, `--ws-token-sha256`, `--remote` and
    `--remote-auth-token-env`. Start one authenticated loopback server:
-   `BRIDGE serve`.
+   `BRIDGE serve`. Keep this terminal open. On Windows wait for “Server ready”.
 2. Start the normal terminal UI against that server:
    `BRIDGE local --project "PROJECT_PATH"`. To resume a saved chat,
-   add `--thread THREAD_UUID`. Close any independent writer first. For a new
-   chat send a first message locally, then use `/status` to find the session ID.
+   use the original project, close any independent writer first and add
+   `--thread THREAD_UUID`. For a new chat send a first message locally,
+   then use `/status` to find the session ID.
    Return to section 2 to check the endpoint before configuring Discord.
 3. For authorized live sharing, verify the active chat and working directory
    still match the agreed pairing, then start the route:
@@ -359,9 +370,35 @@ For another conversation, repeat only the missing steps on the same server.
 Do not stop another server or remove its live key. A different endpoint has
 its own manager.
 
-Start with local-only decisions. Only add `--approvals` to `run` after
-explicit consent to remote command decisions. To change modes, stop only
-the intended route and run it again with the new settings.
+### Decide where to review requests
+
+Leave both flags off by default. Pairing alone never authorizes remote
+decisions. If requested, confirm which mode the owner wants unless already
+specified. Append at most one flag to `run`. To change modes, stop only
+that route and run it again.
+
+- `--approvals` enables one-time decisions for eligible local commands.
+- `--all-approvals` requires separate explicit authorization. It also offers
+  supported file changes, permission grants, command and network rules,
+  questions and MCP requests. Explain that reviews can disclose file contents
+  and form values. Session grants can affect later turns. Saved rules can
+  persist after disconnect. Choose the narrowest scope and verify the target
+  and duration before confirming.
+
+Read the entire screened JSON request, including all numbered parts of long
+reviews. Controls are bound to the owner, channel, message and pending request.
+They expire after five minutes. In either remote mode the owner can send
+`!pending` to refresh outstanding reviews. This replaces the old controls.
+It never authorizes work or retries a submitted decision. If delivery is
+uncertain, check Codex locally before taking another action.
+
+For questions, use the offered options or free text when allowed. For MCP
+forms, use the declared values and enter a multiselect as a JSON array such
+as `["red", "blue"]`. Review the final values before submitting. Keep secrets,
+authentication codes and device verification local. A bare HTTPS origin may
+be acknowledged separately after opening it externally. Complete other URL
+requests locally. For unsupported prompts, use Codex directly. See the
+[approval coverage guide](https://github.com/SpielSoft/codex-discord/blob/main/docs/approval-coverage.md).
 
 ### Inspect or stop sharing
 
@@ -388,12 +425,18 @@ that the question appears once in the open local conversation and the
 completed answer appears once in Discord. Then send a local message and
 confirm it appears in the paired channel. Do not use sensitive information.
 
-To verify optional Discord approvals, use a harmless request with the
-operator's permission. Confirm the same prompt appears locally and in Discord,
+With the operator's permission, test remote decisions with a harmless request
+and no hardware. Confirm the same prompt appears locally and in Discord,
 then decline it on one side and check that the other prompt retires. If Codex
 handles the request without a human prompt, remote approval remains unverified.
 
 ### Troubleshooting
+
+Use an interactive terminal for hidden token entry. On Windows, if the
+prompt reports a Ctrl+V character, use the terminal's Paste command. Paste
+only the token, without quotes or a Bot prefix. No characters should echo.
+If the terminal cannot hide input, use a private token file as described
+above. Never send tokens or console captures containing them to the agent.
 
 If the bot is online but silent, check ownership, Message Content Intent,
 the exact channel and whether `run` is still active. If it can't see the server,
@@ -413,21 +456,15 @@ rotating its token affects every route using that identity.
 
 - New plain messages from the configured owner start a turn, or steer the
   specific active turn. No mention needed. No DMs, threads, webhooks, bots,
-  attachment handling, history replay, edit replay or chat commands.
+  attachment handling, history replay or edit replay. In remote decision
+  modes the exact message `!pending` refreshes reviews instead of prompting Codex.
 - New local user text and completed assistant replies mirror automatically.
   No intermediate commentary, tool logs or history import. Long messages split.
   Mention notifications are disabled. A basic secret filter is best effort;
   only use a chat whose contents, command details and paths may go to Discord.
-- Permission prompts appear in both places. With `--approvals`, eligible
-  local commands have **Approve once** and either **Decline** or **Reject and
-  stop turn**, according to Codex. Buttons are tied to the pending request,
-  message, channel and owner and expire after five minutes. The server's
-  resolution retires the controls. No persistent grants, shell rule changes or
-  interpretation of chat text as approval. Review file changes, requests for
-  added permissions, hidden commands and unsupported decisions locally.
-- Normal conversation can still prompt work within Codex's existing permissions.
-  Do not attach equipment-control sessions. Each thread retains its own
-  sandbox and approval policy.
+- Chat text never approves requests. Normal conversation can still prompt
+  work within Codex's existing permissions. Blocking requests pause ordinary
+  input until resolved. Codex can also ask a nonblocking question.
 - The bridge records inbound message IDs before submission. If it says
   **Message not submitted**, the route stays open. Resend as a new message.
   For **Delivery unconfirmed**, check the local chat and bridge status first.

@@ -56,7 +56,7 @@ def forward(ws):
 
 
 @contextmanager
-def child_process(command, *, key=None):
+def child_process(command, *, key=None, background=False):
     startup = handle = None
     if key is not None:
         import msvcrt
@@ -75,6 +75,8 @@ def child_process(command, *, key=None):
             command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL if background else None,
+            creationflags=subprocess.CREATE_NO_WINDOW if background else 0,
             startupinfo=startup,
         )
     finally:
@@ -137,7 +139,7 @@ def wait_for_listener(child, port):
 
 
 @contextmanager
-def loopback_server(command, state, port):
+def loopback_server(command, state, port, *, background=False):
     token = secrets.token_urlsafe(32)
     endpoint = f"ws://127.0.0.1:{port}"
     path = state / f"server-{port}.key"
@@ -155,7 +157,9 @@ def loopback_server(command, state, port):
             if os.name == "nt"
             else None
         )
-        child = stack.enter_context(child_process([*command, *flags], key=key))
+        child = stack.enter_context(
+            child_process([*command, *flags], key=key, background=background)
+        )
         wait_for_listener(child, port)
         if key is None:
             store(path, token)

@@ -2,12 +2,12 @@
 
 import asyncio
 import logging
-import time
+import secrets
 
 import aiohttp
 import discord
-from websockets.exceptions import WebSocketException
 
+from .approval_ui import Controls
 from .codex import BridgeError
 from .session import SECRET
 from .storage import identify_delay
@@ -72,24 +72,15 @@ def check_access(target, guilds, *, allow_public_probe):
     return ""
 
 
-class Card(discord.ui.View):
-    def __init__(self, route, text, decide, deny, binding=None):
-        super().__init__(timeout=300)
-        self.binding = binding
-        self.route, self.text, self.decide = route, text, decide
-        self.expires = time.monotonic() + 300
-        self.sent = False
-        self.closed = False
-        self.deny = deny
-        if deny == "cancel":
-            self.decline.label = "Reject and stop turn"
-        if decide is None:
-            self.clear_items()
+class Card(Controls):
+    def __init__(self, route, text, decide, review, binding=None):
+        super().__init__(route, text, decide, review, binding)
 
     async def close(self, status):
         if self.closed:
             return
         self.closed = True
+        self.values.clear()
         self.stop()
         if self.binding and not self.binding.online:
             return
@@ -100,48 +91,6 @@ class Card(discord.ui.View):
         except (discord.HTTPException, DiscordDisconnected):
             # An edit is cosmetic. Never mask the reason for stopping the route.
             log.warning("Could not remove expired buttons. Decisions remain disabled.")
-
-    async def on_timeout(self):
-        await self.close("Discord controls expired. Check locally.")
-
-    async def choose(self, interaction, decision):
-        allowed = (
-            not self.closed
-            and (not self.binding or self.binding.online)
-            and self.decide
-            and time.monotonic() < self.expires
-            and interaction.message
-            and interaction.message.id == self.message.id
-            and not interaction.user.bot
-            and self.route.permits(
-                interaction.guild_id, interaction.channel_id, interaction.user.id
-            )
-        )
-        if not allowed:
-            await interaction.response.send_message("Not available.", ephemeral=True)
-            return
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            sent = (
-                not self.closed
-                and (not self.binding or self.binding.online)
-                and time.monotonic() < self.expires
-                and await self.decide(self, decision)
-            )
-            note = (
-                "Sent to Codex. Wait for resolution." if sent else "No longer pending."
-            )
-        except (BridgeError, OSError, WebSocketException):
-            note = "Decision unconfirmed. Check locally."
-        await interaction.followup.send(note, ephemeral=True)
-
-    @discord.ui.button(label="Approve once", style=discord.ButtonStyle.primary)
-    async def approve(self, interaction, _button):
-        await self.choose(interaction, "accept")
-
-    @discord.ui.button(label="Decline", style=discord.ButtonStyle.danger)
-    async def decline(self, interaction, _button):
-        await self.choose(interaction, self.deny)
 
 
 class Gateway(discord.Client):
@@ -296,7 +245,7 @@ class Binding:
         if approvals and app.interactions_endpoint_url:
             raise BridgeError(
                 "This bot sends button clicks to an Interactions Endpoint URL. "
-                "Omit --approvals or use a separate bot."
+                "Omit both approval flags or use a separate bot."
             )
         return app.owner.id
 
@@ -357,10 +306,27 @@ class Binding:
                     raise BridgeError("Discord route unavailable. Delivery stopped.")
                 await rest(self.target.send(chunk, suppress_embeds=True), self)
 
-    async def card(self, text, decide, deny):
+    async def card(self, text, decide, review):
         if self.failed.is_set():
             raise BridgeError("Discord route unavailable. Review the request locally.")
-        card = Card(self.route, text, decide, deny, self)
+        # Each segment is independently fenced. Do not create any interactive
+        # components until the entire screened review has been delivered.
+        if len(text.encode("utf-16-le")) > 3600:
+            title, _, detail = text.partition("```json\n")
+            detail = detail.removesuffix("\n```")
+            if not detail.isascii():
+                raise BridgeError("Unexpected approval format. Review in Codex.")
+            tag = secrets.token_hex(4)
+            parts = [detail[i : i + 1750] for i in range(0, len(detail), 1750)]
+            for i, part in enumerate(parts, 1):
+                if not self.online:
+                    raise DiscordDisconnected("Disconnected during approval review.")
+                segment = f"{title} · {tag} · {i}/{len(parts)}\n```json\n{part}\n```"
+                await rest(self.target.send(segment, suppress_embeds=True), self)
+            text = f"{title} · {tag} · Review all {len(parts)} parts above before deciding."
+        if not self.online:
+            raise DiscordDisconnected("Discord unavailable before sending review.")
+        card = Card(self.route, text, decide, review, self)
         card.message = await rest(
             self.target.send(text, view=card if decide else None, suppress_embeds=True),
             self,

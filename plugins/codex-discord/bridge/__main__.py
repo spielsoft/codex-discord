@@ -7,9 +7,11 @@ import json
 import os
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 from websockets.exceptions import WebSocketException
@@ -19,7 +21,7 @@ from .codex import BridgeError, connected
 from .control import Control, election, request
 from .discovery import discover, private_socket
 from .hub import Hub
-from .storage import directory, prompt, read, store
+from .storage import directory, prompt, read, read_bot_token, save_bot_token, store
 
 LOCAL_ENV = "CODEX_BRIDGE_LOCAL_BEARER"
 
@@ -51,6 +53,12 @@ def parse(argv):
             )
         if name in ("local", "probe", "run"):
             sub.add_argument("--project", type=Path, required=True)
+        if name == "local" and os.name == "nt":
+            sub.add_argument(
+                "--start-server",
+                action="store_true",
+                help="Start a private background server for the lifetime of this CLI",
+            )
         if name in ("probe", "run"):
             sub.add_argument("--bot", type=int, required=True)
             sub.add_argument(
@@ -76,10 +84,16 @@ def parse(argv):
                 required=True,
                 help="Discord app owner's numeric user ID",
             )
-            sub.add_argument(
+            mode = sub.add_mutually_exclusive_group()
+            mode.add_argument(
                 "--approvals",
                 action="store_true",
                 help="Allow owner-only one-time command decisions",
+            )
+            mode.add_argument(
+                "--all-approvals",
+                action="store_true",
+                help="Also enable owner-only permission, file, policy, MCP and input decisions",
             )
     a = parser.parse_args(argv)
     if getattr(a, "thread", None):
@@ -147,13 +161,7 @@ def codex_executable():
 def local_command(a, state):
     exe = codex_executable()
     path = state / f"server-{a.port}.key"
-    if a.command == "serve":
-        if os.name == "nt":
-            from .relay import loopback_server, windows_job
-
-            windows_job()
-            with loopback_server([exe, "app-server"], state, a.port) as (child, _, _):
-                return child.wait()
+    if a.command == "serve" and os.name != "nt":
         token = secrets.token_urlsafe(32)
         digest = hashlib.sha256(token.encode()).hexdigest()
         store(path, token)
@@ -173,13 +181,38 @@ def local_command(a, state):
         finally:
             if read(path) == token:
                 path.unlink()
-    token = read(path)
-    if not token:
-        raise BridgeError("Start the local bridge server first.")
-    command = [exe, "--remote", a.endpoint, "--remote-auth-token-env", LOCAL_ENV]
-    if a.thread:
-        command.extend(["resume", a.thread])
-    return subprocess.call(command, env={**os.environ, LOCAL_ENV: token}, cwd=a.project)
+    with ExitStack() as stack:
+        if os.name == "nt" and (a.command == "serve" or a.start_server):
+            from .relay import loopback_server, windows_job
+
+            windows_job()
+            child, address, token = stack.enter_context(
+                loopback_server(
+                    [exe, "app-server"], state, a.port, background=a.command == "local"
+                )
+            )
+            if a.command == "serve":
+                print(
+                    f"Server ready at {address}. Keep this terminal open.", flush=True
+                )
+                return child.wait()
+            print(
+                f"Server ready at {address}. Exiting this CLI stops the server.",
+                flush=True,
+            )
+        else:
+            token = read(path)
+            if not token:
+                raise BridgeError("Start the local bridge server first.")
+        command = [exe, "--remote", a.endpoint, "--remote-auth-token-env", LOCAL_ENV]
+        if a.thread:
+            command.extend(["resume", a.thread])
+        elif os.name == "nt":
+            # A remote Windows thread otherwise inherits the server's working directory.
+            command.extend(["--cd", str(a.project)])
+        return subprocess.call(
+            command, env={**os.environ, LOCAL_ENV: token}, cwd=a.project
+        )
 
 
 def check_project(a, state):
@@ -207,7 +240,7 @@ async def dispatch(hub, payload):
     if args.command == "run" and args.thread in hub.routes:
         return await hub.attach(args, token)
     if not token:
-        token = read(args.token_file or hub.state / f"bot-{args.bot}.key")
+        token = read_bot_token(args.token_file or hub.state / f"bot-{args.bot}.key")
         if not token and (args.token_file or token is not None):
             raise BridgeError("The specified token file is missing or empty.")
     if not token and args.share_bot and args.bot in hub.links:
@@ -349,7 +382,7 @@ def main(argv=None):
     message = asyncio.run(invoke(a, state, payload, bearer=bearer))
     print(message, flush=True)
     if remember:
-        store(credential, payload["token"])
+        save_bot_token(credential, payload["token"])
         print("Verified bot token saved for this OS user. Future launches reuse it.")
     return 0
 
@@ -361,6 +394,10 @@ def cli():
         sys.exit(130)
     except BridgeError as exc:
         sys.exit(str(exc))
+    except sqlite3.Error:
+        sys.exit(
+            "Cannot open the bridge database. Check free space and write access to .codex-discord-bridge."
+        )
     except Exception as exc:  # noqa: BLE001 - never log raw exceptions containing credentials
         sys.exit(
             f"Stopped ({type(exc).__name__}). Check credentials, permissions and the local session."

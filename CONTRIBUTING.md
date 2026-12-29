@@ -52,7 +52,8 @@ When preparing a release, keep the plugin manifest, launcher metadata and
 Codex client version in sync. Install from the intended marketplace and
 follow the [pairing guide](plugins/codex-discord/skills/discord/references/bridge.md)
 on each target platform. Verify message delivery and both approval surfaces
-using a disposable project. Check that changing permission modes in each
+using a disposable project. Record the results in the [approval coverage table](docs/approval-coverage.md).
+Check that changing permission modes in each
 actual UI stops sharing. On Windows verify a Store launch after an update.
 Keep credentials, local state and personal
 identifiers outside the checkout.

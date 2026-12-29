@@ -83,10 +83,23 @@ reports that nothing was submitted and still delivers the completed answer.
 It never applies that message to a different turn. On a timeout or internal
 error, delivery is uncertain: check the local chat before resending.
 
-An outstanding request blocks new Discord input. With `--approvals`, an
-eligible command can be decided once using a message-bound button. A local
-decision, a completed turn or a stopped route invalidates the controls.
-Only Codex resolves the request. Other prompts require local attention.
+Requests block ordinary Discord input unless Codex marks a question as
+nonblocking. Decisions stay local by default. With `--approvals` the owner
+can decide eligible local commands once. The separate `--all-approvals`
+mode adds supported file, permission, policy, question and MCP controls.
+See [approval coverage](approval-coverage.md) for the exact scope.
+
+The bridge screens the complete request before splitting long JSON reviews
+across messages. It enables controls after delivery and binds each review to
+the pending request, channel, message and owner. Chat text never becomes an
+approval. The bridge validates form answers and builds typed replies from the
+reviewed schema. Only Codex resolves the request.
+
+Controls expire after five minutes. In either remote mode, the owner can send
+`!pending` to replace controls for outstanding requests. A submitted decision
+is never retried automatically or by `!pending`. A resolution, the end of the
+associated turn or a stopped route retires controls. A standalone MCP
+request without a turn ID survives unrelated turn completion.
 
 During a resumable Discord interruption, `status` reports `suspended`.
 The bridge keeps the Codex connection and pauses each route's bounded
@@ -97,9 +110,12 @@ or a pause lasting five minutes stops the route. Discord can redeliver
 recent messages on resume; messages older than two minutes at processing
 time are refused. No chat history is fetched.
 
-A terminated Gateway connection or transient Discord send failure can trigger
+A lost Gateway, transient Discord send failure or closed Codex socket can trigger
 up to three reconnect attempts, with delays of 2, 4 and 8 seconds. Each
 attempt rechecks the bot, channel and thread. A successful attachment resets
 the count. A fresh connection cannot recover missed messages. An uncertain
-submission stops the route without retrying. If the Codex connection closes, verify the endpoint again
-before reconnecting.
+message submission stops the route without retrying. A new attachment uses the
+same authenticated endpoint and requires the original thread to remain loaded.
+Only requests replayed by Codex can regain controls. The bridge never sends a
+cached decision on reconnect. If the server has gone away or the original
+thread cannot be verified, check the local session before pairing again.

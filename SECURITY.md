@@ -3,7 +3,7 @@
 Sharing gives the Discord application's owner the ability to prompt a real
 local agent. Commands permitted by the current sandbox can run without any
 additional prompt. Use a dedicated account, a low-risk project and one
-private text channel per agent. Do not pair equipment-control sessions.
+private text channel per agent for initial testing.
 
 Prefer dedicated bots for distinct sender names and permissions. With
 `--share-bot`, each connection can receive events for every channel the bot
@@ -19,6 +19,31 @@ overrides against the original pairing. This detects changed overrides,
 not changes in who holds a role. The bot does not request the members
 intent. Administrator access bypasses channel overrides. Review role
 membership and server administrators separately.
+
+## Remote decisions
+
+Decide locally by default. Enable `--approvals` only for one-time decisions
+on eligible local commands. Choose `--all-approvals` separately if the owner
+also needs broader controls. These may expose file contents, arguments,
+hosts and form values to Discord. A compromised owner account can use any
+enabled control. Screened requests can still contain sensitive information.
+Never enter credentials or authentication codes in Discord.
+
+Read every part of a review. Check the target, requested access and duration.
+Prefer the smallest necessary grant. A session grant can affect later work,
+and a saved command or network rule can persist after disconnect. Stopping
+the bridge does not reverse a grant. Inspect and revoke it locally in Codex.
+Use the [coverage guide](docs/approval-coverage.md) to identify decisions that
+require local review.
+
+## Supervised experiments
+
+Test the route with disposable data and no hardware connected. Before a
+remote experiment, agree who supervises it, who can intervene locally and
+what to do if communications fail. Keep hardware interlocks and an emergency
+stop independent of the bridge, Codex and Discord. Messages can be delayed,
+lost or delivered after reconnection. Stopping a route, interrupting a turn
+or losing contact does not guarantee that a running process or instrument stops.
 
 ## Local trust boundary
 
@@ -92,13 +117,14 @@ directory. The relay checks that its child or a descendant owns the listener
 before sending the key. Windows removes each new Desktop or CLI `serve`
 key when the last handle closes, including after forced shutdown. The
 bridge never sweeps existing keys. Verify the server has stopped before
-removing any stale key. Use a dedicated trusted runtime, don't
-point the launcher at downloaded replacement binaries, and do not use it
-on production equipment. Reopening the normal app skips the adapter.
+removing any stale key. Use a dedicated trusted runtime. Never point the
+launcher at downloaded replacement binaries. Reopening the normal app skips
+the adapter.
 
-Remote buttons are optional, one-time and bound to the owner and pending
-request. Review unsupported decisions locally. Stop the bridge immediately
-if access is in doubt. Revoke Discord access, rotate the token and review
+## Incident response
+
+Stop the bridge immediately if access is in doubt. Revoke Discord access,
+rotate the token and review
 both clients for unexpected actions. See the [pairing guide](plugins/codex-discord/skills/discord/references/bridge.md).
 
 Report suspected vulnerabilities privately to spielman@spielsoft.com.

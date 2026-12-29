@@ -10,12 +10,19 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
 
-CLIENT_VERSION = "0.10.3"
+from .decisions import FILES, LEGACY, REQUESTS, thread_id
+
+CLIENT_VERSION = "0.11.0"
 
 
 class BridgeError(Exception):
     """Safe to display. Do not put raw server messages or paths in these errors."""
+
+
+class CodexDisconnected(BridgeError):
+    """The socket closed. Only a fresh authenticated attachment can restore it."""
 
 
 class InputRejected(BridgeError):
@@ -118,6 +125,75 @@ class Codex:
         self.sequence = 0
         self.pending = {}
         self.events = asyncio.Queue(maxsize=256)
+        self.requests = {}
+        self.patches = {}
+
+    def track(self, packet):
+        """Invalidate controls at socket receipt, even if Discord delivery is paused."""
+        if not self.scope or thread_id(packet) != self.scope[0]:
+            return
+        method = packet["method"]
+        p = packet["params"]
+        turn = p.get("turnId")
+        if method in REQUESTS and "id" in packet:
+            if self.requests.get(packet["id"]) != packet:
+                self.requests[packet["id"]] = packet
+        elif method == "serverRequest/resolved":
+            self.requests.pop(p["requestId"], None)
+        elif method in ("thread/closed", "thread/archived"):
+            self.requests.clear()
+            self.patches.clear()
+        elif method == "turn/completed":
+            ended = p["turn"]["id"]
+            for key, request in list(self.requests.items()):
+                if (
+                    request["params"].get("turnId") == ended
+                    or request["method"] in LEGACY
+                ):
+                    del self.requests[key]
+            self.patches = {k: v for k, v in self.patches.items() if k[0] != ended}
+        elif method == "item/fileChange/patchUpdated":
+            self.patches[turn, p["itemId"]] = p["changes"]
+        elif method == "item/started" and p["item"]["type"] == "fileChange":
+            self.patches[turn, p["item"]["id"]] = p["item"]["changes"]
+
+    def current(self, packet, changes):
+        if self.requests.get(packet["id"]) is not packet:
+            return False
+        p = packet["params"]
+        return (
+            packet["method"] != FILES
+            or self.patches.get((p.get("turnId"), p.get("itemId"))) == changes
+        )
+
+    async def patch_for(self, packet):
+        p = packet["params"]
+        key = p.get("turnId"), p.get("itemId")
+        if not all(key):
+            return None
+        if key not in self.patches:
+            # Reattached clients may have missed item/started. Read just this
+            # item. A concurrently delivered patchUpdated takes precedence.
+            try:
+                result = await self.call(
+                    "thread/items/read",
+                    threadId=p["threadId"],
+                    turnId=key[0],
+                    itemIds=[key[1]],
+                )
+            except (BridgeError, TimeoutError):
+                return self.patches.get(key)
+            for row in result.get("data", []):
+                if row.get("turnId") != key[0] or row.get("outputDeferred"):
+                    continue
+                item = row.get("item", {})
+                if (
+                    item.get("id") == key[1]
+                    and item.get("type") == "fileChange"
+                    and self.requests.get(packet["id"]) is packet
+                ):
+                    self.patches.setdefault(key, item.get("changes"))
+        return self.patches.get(key)
 
     async def read(self):
         try:
@@ -125,6 +201,7 @@ class Codex:
                 packet = json.loads(data)
                 if "method" in packet:
                     method = packet["method"]
+                    self.track(packet)
                     # Do not let Discord's paused queue delay a safety stop.
                     if method == "thread/settings/updated" and self.scope:
                         thread, project = self.scope
@@ -134,7 +211,15 @@ class Codex:
                                 params["threadSettings"], project, self.socket_path
                             )
                             continue
+                    if (
+                        method == "item/started"
+                        and packet.get("params", {}).get("item", {}).get("type")
+                        != "fileChange"
+                    ):
+                        continue
                     if "id" in packet or method in (
+                        "item/started",
+                        "item/fileChange/patchUpdated",
                         "item/completed",
                         "turn/started",
                         "turn/completed",
@@ -148,13 +233,17 @@ class Codex:
                     future = self.pending.get(packet.get("id"))
                     if future and not future.done():
                         future.set_result(packet)
+        except ConnectionClosed:
+            pass
         finally:
+            self.requests.clear()
+            self.patches.clear()
             for future in self.pending.values():
                 if not future.done():
                     future.set_exception(
                         BridgeError("Codex disconnected. Check the local session.")
                     )
-        raise BridgeError("Codex disconnected. Reattach manually.")
+        raise CodexDisconnected("Codex disconnected. Check the original endpoint.")
 
     async def call(self, method, **params):
         self.sequence += 1
@@ -246,8 +335,11 @@ class Codex:
     async def answer(self, request, decision):
         if decision not in ("accept", "decline", "cancel"):
             raise BridgeError("Only one-time decisions are supported.")
+        await self.respond(request, {"decision": decision})
+
+    async def respond(self, request, result):
         await self.ws.send(
-            json.dumps({"id": request, "result": {"decision": decision}})
+            json.dumps({"id": request, "result": result}, allow_nan=False)
         )
 
 

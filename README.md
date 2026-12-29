@@ -5,9 +5,8 @@ Write in the channel to start a turn or steer the current one. Local user
 messages and final replies appear automatically in Discord. Progress updates,
 tool output and earlier conversation history stay local.
 
-Only the personal owner of the Discord application can send input. Permission
-requests appear in both clients; decisions stay local unless you explicitly
-enable one-time Discord buttons for eligible commands.
+Only the personal owner of the Discord application can send input. Decisions
+stay local by default. You can opt into owner-only controls for each route.
 
 ## Quickstart
 
@@ -104,6 +103,47 @@ receipts live separately in `~/.codex-discord-bridge`.
 On Windows use the current bridge command for both Desktop and CLI
 sessions. Bridges before 0.10.3 cannot open the new temporary server key.
 
+## Start a shared CLI session on Windows
+
+For one terminal, open PowerShell in your project directory and run
+
+```powershell
+$bridge = (Get-Content -Raw "$HOME\.codex-discord\runtime.json" | ConvertFrom-Json).command
+& $bridge local --start-server --project .
+```
+
+This starts an authenticated Codex app-server in the background and opens the
+interactive CLI in the same terminal. **Exiting this CLI stops its server**
+and disconnects any routes using it. The default port is 46137 on loopback.
+If it is busy, choose another port with `--port NUMBER`.
+
+### Keep the server running between CLI sessions
+
+For an independent server, use two PowerShell terminals. In the first, run
+
+```powershell
+$bridge = (Get-Content -Raw "$HOME\.codex-discord\runtime.json" | ConvertFrom-Json).command
+& $bridge serve
+```
+
+When the server is ready, open the second terminal in your project directory.
+Start the interactive Codex CLI against that server.
+
+```powershell
+$bridge = (Get-Content -Raw "$HOME\.codex-discord\runtime.json" | ConvertFrom-Json).command
+& $bridge local --project $PWD.Path
+```
+
+The bridge passes the temporary credential to the client automatically.
+If you choose a different port, append the same `--port NUMBER` to both commands.
+For a saved conversation, close its original client first and append
+`--thread THREAD_UUID` to the second command. A Windows session already
+using a private Unix socket cannot switch servers in place.
+
+Send a first message in the new CLI and follow the connection steps below.
+The Discord relay runs separately after pairing. Starting the two terminals
+alone does not connect to Discord.
+
 ## Connect a conversation
 
 Choose a read-only or workspace-write conversation with approvals enabled
@@ -127,5 +167,24 @@ Installation alone starts nothing. Keep the first bridge process running.
 Later connections on the same server register with that manager. Ask
 `$discord` for status or to disconnect just this conversation. Closing the
 manager disconnects all its channels.
+
+## Choose how to review requests
+
+| Option on `run` | What the owner can decide in Discord |
+| --- | --- |
+| Neither flag | Nothing. Review requests in Codex. |
+| `--approvals` | One-time decisions for eligible local commands. |
+| `--all-approvals` | Also review supported file changes, permissions, policy rules, questions and MCP requests. Some grants can outlast the current turn. |
+
+Read every part of the request before using a control. Chat text cannot
+approve a request. Controls expire after five minutes. With either flag,
+the owner can send `!pending` to refresh outstanding reviews. This never
+resends a decision. Keep credentials and device verification local.
+See [approval coverage](docs/approval-coverage.md) for supported actions.
+
+For supervised remote experiments, test without hardware first. Keep
+interlocks and an emergency stop independent of Discord and Codex. A
+disconnect can leave an experiment running. Review [Security](SECURITY.md)
+before pairing.
 
 [Architecture](docs/bridge.md) · [Security](SECURITY.md) · [Development](CONTRIBUTING.md) · [MIT license](LICENSE)

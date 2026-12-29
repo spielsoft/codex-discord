@@ -3,16 +3,18 @@
 import asyncio
 import os
 import secrets
+import sqlite3
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
+import aiohttp
 import discord
 
-from .codex import BridgeError
+from .codex import BridgeError, CodexDisconnected
 from .discord_io import Binding, DiscordDisconnected, Gateway
 from .runtime import probe, run_route
 from .session import Route
-from .storage import reserve
+from .storage import check_bot_token, reserve
 
 
 @dataclass(frozen=True)
@@ -32,14 +34,15 @@ class Pairing:
                 args.user,
                 args.thread,
                 args.project,
-                args.approvals,
+                args.approvals or args.all_approvals,
+                args.all_approvals,
             ),
         )
 
     def describe(self):
         r = self.route
         mode = "shared" if self.shared else "dedicated"
-        approvals = "one-time" if r.approvals else "local"
+        approvals = "extended" if r.extended else "one-time" if r.approvals else "local"
         return (
             f"thread {r.thread}, bot {self.bot} ({mode}), server {r.guild}, "
             f"channel {r.channel}, owner {r.user}, approvals {approvals}"
@@ -58,18 +61,32 @@ class Link:
                 await self.bot.start(self.token, reconnect=False)
         except BridgeError as exc:
             self.bot.login_error = str(exc)
+        except sqlite3.Error:
+            self.bot.login_error = (
+                "Cannot access the local Discord login database. "
+                "Check write access to .codex-discord-bridge."
+            )
         except (
             discord.LoginFailure,
             discord.PrivilegedIntentsRequired,
             discord.ConnectionClosed,
+            discord.HTTPException,
         ) as exc:
             # With reconnect=False, discord.py can raise a raw gateway close code.
             code = getattr(exc, "code", None)
-            if isinstance(exc, discord.LoginFailure) or code == 4004:
-                self.bot.login_error = "Discord rejected the bot token."
+            status = getattr(exc, "status", None)
+            if isinstance(exc, discord.LoginFailure) or code == 4004 or status == 401:
+                self.bot.login_error = (
+                    "Discord rejected the bot token. Check that the pasted or saved "
+                    "value is the current bot token for this application."
+                )
             elif isinstance(exc, discord.PrivilegedIntentsRequired) or code == 4014:
                 self.bot.login_error = (
                     "Enable Message Content Intent on the Discord bot."
+                )
+            elif status == 403:
+                self.bot.login_error = (
+                    "Discord denied login. Check bot access and network restrictions."
                 )
         finally:
             self.bot.disconnect_routes()
@@ -96,7 +113,9 @@ async def guarded(binding, work):
         if binding.gateway.login_error:
             raise BridgeError(binding.gateway.login_error)
         if binding.disconnected:
-            raise DiscordDisconnected("Discord disconnected.")
+            raise DiscordDisconnected(
+                "Discord disconnected. Check network access and Discord availability."
+            )
         raise BridgeError("Discord channel permissions changed or queue full.")
     finally:
         binding.failed.set()
@@ -138,6 +157,7 @@ class Hub:
 
     @asynccontextmanager
     async def bind(self, args, token):
+        check_bot_token(token)
         link = self.links.get(args.bot)
         if link is None or link.bot.disconnected.is_set():
             link = self.links[args.bot] = Link(args.bot, self.state, token)
@@ -159,16 +179,22 @@ class Hub:
                 await link.close()
 
     async def verify(self, binding, args):
-        async with asyncio.timeout(45):
-            await binding.gateway.ready.wait()
-            owner = await binding.verify(
-                allow_public_probe=args.command == "probe",
-                approvals=args.command == "run" and args.approvals,
-            )
-            if args.command == "run" and owner != args.user:
-                raise BridgeError(
-                    "The specified user must be the Discord application owner."
+        try:
+            async with asyncio.timeout(45):
+                await binding.gateway.ready.wait()
+                owner = await binding.verify(
+                    allow_public_probe=args.command == "probe",
+                    approvals=args.command == "run"
+                    and (args.approvals or args.all_approvals),
                 )
+        except TimeoutError:
+            raise BridgeError(
+                "Discord verification timed out. Check Gateway connectivity and retry."
+            ) from None
+        if args.command == "run" and owner != args.user:
+            raise BridgeError(
+                "The specified user must be the Discord application owner."
+            )
 
     async def probe(self, args, token):
         with reserve(
@@ -178,7 +204,18 @@ class Hub:
 
                 async def check():
                     await self.verify(binding, args)
-                    message_id = await probe(binding)
+                    try:
+                        message_id = await probe(binding)
+                    except (discord.Forbidden, discord.NotFound):
+                        raise BridgeError(
+                            "Discord denied access to the probe channel. Check its "
+                            "ID and the bot's View Channel and Send Messages permissions."
+                        ) from None
+                    except (aiohttp.ClientError, OSError, discord.HTTPException):
+                        raise BridgeError(
+                            "Probe delivery unconfirmed. Check the Discord channel "
+                            "and network connection before retrying."
+                        ) from None
                     return binding.report(
                         f"Verified Discord sender {binding.sender!a} (bot {args.bot}) "
                         f"in channel {args.channel}. Message ID {message_id}"
@@ -237,11 +274,11 @@ class Hub:
                         try:
                             await guarded(binding, self.share(binding, args, reg))
                             return
-                        except DiscordDisconnected:
+                        except (DiscordDisconnected, CodexDisconnected):
                             if not reg.ready.done() or reg.retries >= 3:
                                 raise
                     # Never retry a submission, permission change or failed Codex RPC.
-                    # A lost Gateway requires fresh identity, channel and thread checks.
+                    # Both transports require fresh identity, channel and thread checks.
                     reg.phase = "reconnecting"
                     print(f"Reconnecting: {pair.describe()}", flush=True)
                     reg.retries += 1

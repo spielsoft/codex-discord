@@ -101,3 +101,5 @@ class Package(unittest.TestCase):
                         timeout=15,
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
+                    if command == "run":
+                        self.assertIn("--all-approvals", result.stdout)
