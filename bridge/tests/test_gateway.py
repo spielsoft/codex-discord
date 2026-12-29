@@ -1,4 +1,5 @@
 import asyncio
+import json
 import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -7,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import aiohttp
 import discord
-from bridge.codex import BridgeError
+from bridge.codex import BridgeError, Codex
 from bridge.discord_io import Binding, Card, Gateway
 from bridge.hub import guarded
 from bridge.runtime import pump, run_route
@@ -21,6 +22,7 @@ class Safety(unittest.IsolatedAsyncioTestCase):
         target.overwrites = {}
         target.guild = Obj(
             id=10,
+            unavailable=False,
             me=Obj(display_name="Test bot"),
             default_role=object(),
             channels=[target],
@@ -45,6 +47,64 @@ class Safety(unittest.IsolatedAsyncioTestCase):
         self.fake.ready.set()
         self.fake.channels = {15: self.binding}
 
+    async def test_settings_failure_revokes_queued_input_before_worker_wakes(self):
+        ready = asyncio.Event()
+        route = Route(10, 15, 20, "only", Path.cwd())
+        message = Obj(
+            guild=Obj(id=10),
+            channel=Obj(id=15),
+            author=Obj(id=20, bot=False),
+            id=1,
+            webhook_id=None,
+            is_system=lambda: False,
+            attachments=[],
+            content="test",
+        )
+        binding = self.binding
+
+        class Socket:
+            send = AsyncMock()
+
+            async def __aiter__(self):
+                await ready.wait()
+                # Both tasks become runnable in the same event-loop iteration.
+                await binding.on_message(message)
+                yield json.dumps(
+                    {
+                        "method": "thread/settings/updated",
+                        "params": {
+                            "threadId": route.thread,
+                            "threadSettings": {
+                                "cwd": str(route.project),
+                                "approvalPolicy": "never",
+                                "sandboxPolicy": {"type": "workspaceWrite"},
+                            },
+                        },
+                    }
+                )
+
+        server = Codex(Socket())
+        server.scope = (route.thread, route.project)
+        server.attach = AsyncMock(return_value=None)
+
+        @asynccontextmanager
+        async def connection(endpoint, bearer):
+            reader = asyncio.create_task(server.read())
+            try:
+                yield server, reader
+            finally:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+
+        with (
+            patch("bridge.runtime.connected", connection),
+            self.assertRaisesRegex(BridgeError, "sandboxed"),
+        ):
+            await guarded(
+                binding, run_route(binding, route, "test", None, ":memory:", ready.set)
+            )
+        server.ws.send.assert_not_awaited()
+
     async def test_private_channel_and_owner(self):
         self.assertEqual(await Binding.verify(self.binding), 20)
         self.everyone.view_channel = True
@@ -56,6 +116,25 @@ class Safety(unittest.IsolatedAsyncioTestCase):
         self.bot_perm.administrator = True
         with self.assertRaises(BridgeError):
             await Binding.verify(self.binding, allow_public_probe=True)
+
+    async def test_guild_outage_revokes_only_its_routes_even_with_cached_channel(self):
+        gateway = Gateway(5, state=Path.cwd())
+        self.addAsyncCleanup(gateway.close)
+        gateway.get_channel = self.fake.get_channel
+        current = gateway.channels[15] = Binding(gateway, 10, 15)
+        other = gateway.channels[16] = Binding(gateway, 11, 16)
+        current.reverify()
+        guild = current.target.guild
+        guild.unavailable = True
+        await gateway.on_guild_unavailable(guild)
+        self.assertTrue(current.failed.is_set())
+        self.assertFalse(other.failed.is_set())
+        with self.assertRaises(BridgeError):
+            Binding(gateway, 10, 15).reverify()
+        guild.unavailable = False
+        await gateway.on_guild_available(guild)
+        self.assertTrue(current.failed.is_set())
+        self.assertFalse(other.failed.is_set())
 
     async def test_access_outside_channel_and_role_change(self):
         target = self.fake.get_channel(15)
@@ -245,6 +324,9 @@ class Safety(unittest.IsolatedAsyncioTestCase):
         gateway.get_channel.return_value = fresh
         await gateway.on_ready()
         self.assertIs(binding.target, fresh)
+        gateway.get_channel.return_value = old
+        await gateway.on_guild_available(old.guild)
+        self.assertIs(binding.target, old)
         self.everyone.view_channel = True
         await gateway.on_guild_role_update(None, None)
         self.assertTrue(binding.failed.is_set())

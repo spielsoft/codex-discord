@@ -30,7 +30,11 @@ Remote command decisions require separate explicit opt-in.
    For installation or repair, follow host policy and prefer Codex's Python
    over the user's default. Install packages only in the private environment.
 3. Run `bridge check` from the intended conversation before bot setup.
-   Let it discover the server. Use the returned thread and endpoint for
+   On Linux the sandbox can hide the existing daemon socket and block
+   loopback. Use a narrowly approved check outside the sandbox before
+   concluding the server is unreachable. Reuse a verified daemon. For a
+   fresh CLI session follow the guide's `serve` and `local` steps.
+   Use the thread and endpoint returned by `check` for
    all later commands. For a private connection, missing thread or unverified
    endpoint, stop and explain the specific result. For ordinary Desktop
    stdio, offer the guide's optional one-launch adapter before a CLI handoff.

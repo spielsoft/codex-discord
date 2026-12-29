@@ -195,6 +195,28 @@ def desktop_args(argv):
     args = argv[argv.index("app-server") + 1 :]
     if args and not args[0].startswith("-"):
         return None
+    # The native parser also accepts options before a helper subcommand.
+    # Adding a listener to a proxy or daemon command breaks its own transport.
+    words = iter(args)
+    for word in words:
+        if word in (
+            "-c",
+            "--config",
+            "--enable",
+            "--disable",
+            "--log-dir",
+            "--cloud-skills-snapshot",
+            "--startup-client-info",
+            "--code-mode-host",
+            "--forced-login-method",
+            "--listen",
+        ):
+            next(words, None)
+        elif word == "--mcp-launch-cwd":
+            next(words, None)
+            next(words, None)
+        elif word in ("daemon", "proxy", "generate-ts", "generate-json-schema", "help"):
+            return None
     if any(
         arg
         in (

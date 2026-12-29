@@ -52,10 +52,15 @@ class Desktop(unittest.TestCase):
             ["exec", "app-server"],
             ["app-server", "daemon", "version"],
             ["app-server", "proxy"],
+            ["app-server", "--analytics-default-enabled", "proxy"],
+            ["app-server", "-c", "key=value", "daemon", "version"],
+            ["app-server", "--strict-config", "generate-json-schema", "--out", "out"],
             ["app-server", "--listen", "unix://"],
             ["app-server", "--print-startup-config"],
         ):
             self.assertIsNone(desktop_args(["codex", *other]))
+        options = ["app-server", "--log-dir", "proxy", "--enable", "daemon"]
+        self.assertEqual(desktop_args(["codex", *options]), options)
 
     def test_does_not_replace_overrides(self):
         for name in ("CODEX_CLI_PATH", "CODEX_APP_SERVER_WS_URL", NATIVE):

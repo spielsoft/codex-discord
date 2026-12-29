@@ -39,10 +39,12 @@ or commands you approve to run outside the sandbox. Stop sharing before
 changing permissions. Never grant the agent unrestricted access to the
 server or its keys to make pairing work.
 
-On macOS, Codex puts the actual socket in its [reserved per-user directory](https://github.com/openai/codex/blob/main/codex-rs/uds/src/daemon_directory.rs)
-under `/private/tmp`. Its [sandbox rules](https://github.com/openai/codex/blob/main/codex-rs/sandboxing/src/seatbelt_daemon.rs)
-deny reads, writes and Unix socket connections there even when `/tmp` is
-writable. The bridge recognizes this exclusion only for the general `/tmp`
+Codex puts its Unix socket in a [reserved per-user directory](https://github.com/openai/codex/blob/main/codex-rs/uds/src/daemon_directory.rs)
+named `codex-daemon-UID` under `/tmp` on Linux or `/private/tmp` on macOS.
+The [Linux bubblewrap sandbox](https://github.com/openai/codex/blob/main/codex-rs/linux-sandbox/src/bwrap.rs)
+masks that directory. The [macOS Seatbelt policy](https://github.com/openai/codex/blob/main/codex-rs/sandboxing/src/seatbelt_daemon.rs)
+denies access to it. Use the daemon only with a Codex build that enforces
+this protection. The bridge recognizes this exclusion only for the general `/tmp`
 grant, a current-user directory (0700) and a current-user socket (0600)
 with Codex's expected name. An explicit writable root inside that directory
 still blocks pairing. Ordinary temporary sockets get no exception.

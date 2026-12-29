@@ -170,7 +170,16 @@ def local_command(a, state):
     token = read(path)
     if not token:
         raise BridgeError("Start the local bridge server first.")
-    command = [exe, "--remote", a.endpoint, "--remote-auth-token-env", LOCAL_ENV]
+    # The remote server otherwise starts threads in its own working directory.
+    command = [
+        exe,
+        "--remote",
+        a.endpoint,
+        "--remote-auth-token-env",
+        LOCAL_ENV,
+        "--cd",
+        str(a.project),
+    ]
     if a.thread:
         command.extend(["resume", a.thread])
     return subprocess.call(command, env={**os.environ, LOCAL_ENV: token}, cwd=a.project)

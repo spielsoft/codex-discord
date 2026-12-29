@@ -258,13 +258,17 @@ with reserve(root, 1, 3, "b", share_bot=True):
                 parse(["local", "--thread", session, "--project", str(self.state)]),
                 self.state,
             )
-            self.assertEqual(proc.call_args.args[0][-2:], ["resume", session])
-            self.assertNotIn("dummy-bearer", proc.call_args.args[0])
+            command = proc.call_args.args[0]
+            self.assertEqual(command[-2:], ["resume", session])
+            self.assertEqual(
+                command[command.index("--cd") + 1], str(self.state.resolve())
+            )
+            self.assertNotIn("dummy-bearer", command)
             self.assertEqual(proc.call_args.kwargs["env"][LOCAL_ENV], "dummy-bearer")
             self.assertEqual(proc.call_args.kwargs["cwd"], self.state.resolve())
 
     @unittest.skipIf(os.name == "nt", "Unix socket metadata")
-    def test_only_protected_macos_socket_is_excluded_from_tmp_grant(self):
+    def test_only_protected_daemon_socket_is_excluded_from_tmp_grant(self):
         tmp = Path("/tmp").resolve()
         uid = os.geteuid()
         folder = tmp / f"codex-daemon-{uid}"
@@ -278,7 +282,7 @@ with reserve(root, 1, 3, "b", share_bot=True):
         parent = SimpleNamespace(st_uid=uid, st_mode=stat.S_IFDIR | 0o700)
         node = SimpleNamespace(st_uid=uid, st_mode=stat.S_IFSOCK | 0o600)
         with (
-            patch.object(sys, "platform", "darwin"),
+            patch.object(sys, "platform", "linux"),
             patch.object(
                 Path,
                 "lstat",
@@ -287,6 +291,8 @@ with reserve(root, 1, 3, "b", share_bot=True):
             ),
         ):
             verify_settings(settings, self.state, path)
+            with patch.object(sys, "platform", "darwin"):
+                verify_settings(settings, self.state, path)
             for other in (
                 tmp / "ordinary" / path.name,
                 tmp / f"codex-daemon-{uid + 1}" / path.name,
@@ -296,7 +302,7 @@ with reserve(root, 1, 3, "b", share_bot=True):
                 with self.subTest(other=other), self.assertRaises(BridgeError):
                     verify_settings(settings, self.state, other)
             for target, attr, value in (
-                (sys, "platform", "linux"),
+                (sys, "platform", "freebsd"),
                 (parent, "st_uid", uid + 1),
                 (node, "st_uid", uid + 1),
                 (parent, "st_mode", stat.S_IFDIR | 0o755),
@@ -312,6 +318,7 @@ with reserve(root, 1, 3, "b", share_bot=True):
                     verify_settings(settings, self.state, path)
             for extra in (
                 folder,
+                folder / "child",
                 Path.home() / ".codex-discord-bridge",
                 Path.home() / ".codex-discord",
             ):

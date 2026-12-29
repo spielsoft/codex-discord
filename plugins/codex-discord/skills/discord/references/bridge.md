@@ -91,8 +91,14 @@ Keep that option even when issuing commands from a different terminal.
 
 From the intended conversation, run the check above without flags. It uses
 `CODEX_THREAD_ID` and the launching Codex process. If no app-server ancestor
-is visible, a private standard Codex Unix socket is a candidate on macOS.
+is visible, a private standard Codex Unix socket is a candidate on Linux and macOS.
 Only a matching entry in the server's live thread list permits setup.
+
+On Linux, a sandboxed check may see an inaccessible socket directory or
+no server process. Run the same check with narrow approval outside the
+sandbox. If the existing daemon hosts the thread, use its verified socket
+for the remaining commands and skip `serve` and `local`. Leave network
+access disabled for the conversation.
 
 From a separate terminal, supply the UUID and known endpoint explicitly.
 For a new shared CLI session, first complete steps 1–2 of section 6 with
@@ -286,7 +292,7 @@ for a shared bot.
   `.codex-discord-bridge/bot-BOT_ID.key` under the operator's home. Existing
   files are reused automatically by `probe` and `run`, never overwritten.
   No password manager or Keychain lookup is required.
-- On macOS the directory and file use 0700 and 0600. On Windows check that
+- On Linux and macOS the directory and file use 0700 and 0600. On Windows check that
   the directory inherits access only for the operator and trusted system
   administrators. Use a local, non-synced profile. Processes running as this
   user may read the file. Use a separate account if that is unacceptable.
@@ -305,8 +311,9 @@ Use a read-only or workspace-write sandbox with approvals enabled and network
 access disabled. Run the bridge outside that sandbox, on the same trusted
 computer. The project and other writable roots must not overlap
 `~/.codex-discord`, `~/.codex-discord-bridge` or the socket directory.
-On macOS, Codex can resolve the launcher's link to a protected socket in
-`/private/tmp/codex-daemon-UID/`. A general `/tmp` grant alone does not
+Codex can resolve its socket link to a protected directory under
+`/tmp/codex-daemon-UID/` on Linux or `/private/tmp/codex-daemon-UID/` on
+macOS. A general `/tmp` grant alone does not
 make that socket writable. Use the verified endpoint as reported. Do not
 move the socket, change its permissions or substitute a different server.
 If the sandbox blocks a local check, use a narrowly approved check or
@@ -322,7 +329,7 @@ to change it, pass the same `--port PORT` to `serve`, `local` and `check`.
    `~/.codex-discord/runtime.json`, or `codex` on PATH if neither is set.
    Rerun the installer if the selected CLI moved. Substitute that executable
    for `CODEX_CLI` below. Confirm sign-in and check `CODEX_CLI app-server --help`
-   and `CODEX_CLI --help` for `--ws-auth`, `--ws-token-sha256`, `--remote` and
+   and `CODEX_CLI --help` for `--ws-auth`, `--ws-token-sha256`, `--cd`, `--remote` and
    `--remote-auth-token-env`. Start one authenticated loopback server:
    `BRIDGE serve`.
 2. Start the normal terminal UI against that server:
@@ -401,8 +408,9 @@ rotating its token affects every route using that identity.
 ## What gets through
 
 - New plain messages from the configured owner start a turn, or steer the
-  specific active turn. No mention needed. No DMs, threads, webhooks, bots,
-  attachment handling, history replay, edit replay or chat commands.
+  specific active turn. No mention needed. Send text separately from files,
+  stickers, polls and forwards. The bridge ignores DMs, threads, webhooks,
+  bots, message history and edits.
 - New local user text and completed assistant replies mirror automatically.
   No intermediate commentary, tool logs or history import. Long messages split.
   Mention notifications are disabled. A basic secret filter is best effort;
@@ -425,6 +433,8 @@ rotating its token affects every route using that identity.
   queued replies and processes any recent messages Discord redelivers.
   Messages older than two minutes require a new message from the owner.
   A five-minute pause, changed channel overrides or a full queue stops sharing.
+- If Discord marks one server unavailable, the bridge stops sharing on that
+  server. Verify channel access and reconnect its routes when it returns.
 - If the Discord connection ends or a send fails temporarily, the bridge
   tries up to three fresh connections. Check both clients for missed messages;
   it does not retry uncertain submissions. Losing the Codex connection stops

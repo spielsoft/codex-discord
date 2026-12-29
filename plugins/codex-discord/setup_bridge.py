@@ -208,12 +208,13 @@ def prepare(base, *, check=False, codex=None):
     try:
         active = json.loads(record.read_text(encoding="utf-8"))
         env = Path(active["environment"])
-        if (
-            env.parent == base
-            and env.name.startswith("env-")
-            and not env.is_symlink()
-            and active["revision"] == fingerprint
-        ):
+        if env.parent == base and env.name.startswith("env-") and not env.is_symlink():
+            # A repair from the plugin may omit --codex. Keep the installer's
+            # selection even when the old environment needs a complete rebuild.
+            if not codex and not check and isinstance(active.get("codex"), str):
+                codex = active["codex"]
+            if active["revision"] != fingerprint:
+                raise ValueError("Outdated bridge")
             expected = {**active, **commands(env)}
             if codex and not check:
                 expected["codex"] = str(codex)

@@ -235,6 +235,19 @@ class Gateway(discord.Client):
     async def on_guild_join(self, _guild):
         self.recheck()
 
+    async def on_guild_unavailable(self, guild):
+        # Guild outages don't necessarily disconnect the Gateway. We can no
+        # longer verify the channel, even if the cached object is still there.
+        for binding in self.channels.values():
+            if binding.expected[1] == guild.id:
+                binding.failure_reason = (
+                    "Discord server unavailable. Verify the pairing again."
+                )
+                binding.failed.set()
+
+    async def on_guild_available(self, _guild):
+        self.recheck()
+
     async def on_guild_role_update(self, _before, _after):
         self.recheck()
 
@@ -307,6 +320,7 @@ class Binding:
             not isinstance(target, discord.TextChannel)
             or target.is_news()
             or target.guild.id != guild
+            or target.guild.unavailable
         ):
             raise BridgeError(
                 "Expected a visible regular text channel in the selected server."

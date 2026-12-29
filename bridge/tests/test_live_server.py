@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import shlex
+import signal
 import socket
 import sqlite3
 import sys
@@ -50,9 +51,9 @@ class ServerFixture(unittest.IsolatedAsyncioTestCase):
         header = await r.readuntil(b"\r\n\r\n")
         length = next(
             (
-                int(l.split(b":")[1])
-                for l in header.lower().splitlines()
-                if l.startswith(b"content-length:")
+                int(line.split(b":")[1])
+                for line in header.lower().splitlines()
+                if line.startswith(b"content-length:")
             ),
             0,
         )
@@ -122,13 +123,14 @@ class ServerFixture(unittest.IsolatedAsyncioTestCase):
         base = "http://127.0.0.1:" + str(fake.sockets[0].getsockname()[1]) + "/v1"
         args = [os.environ["BRIDGE_TEST_CODEX"], "app-server"]
         for k, v in {
-            "model": "gpt-5.4",
+            "model": "fixture",
             "model_provider": "fixture",
             "model_providers.fixture.name": "Fixture",
             "model_providers.fixture.base_url": base,
             "model_providers.fixture.wire_api": "responses",
             "model_providers.fixture.request_max_retries": 0,
             "model_providers.fixture.stream_max_retries": 0,
+            "features.plugins": False,
             "features.shell_snapshot": False,
             "analytics.enabled": False,
             "cli_auth_credentials_store": "file",
@@ -143,6 +145,8 @@ class ServerFixture(unittest.IsolatedAsyncioTestCase):
         }
         env.update(
             CODEX_HOME=str(self.project),
+            # A background marketplace clone can outlive the disposable server.
+            GIT_ALLOW_PROTOCOL="file",
             TMPDIR=str(self.project),
             TEMP=str(self.project),
             TMP=str(self.project),
@@ -320,6 +324,75 @@ class LiveServer(ServerFixture):
             pass
         return tid
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux terminal UI")
+    async def test_linux_local_opens_requested_project_on_shared_server(self):
+        import termios
+
+        # Changing the client's cwd alone leaves the thread in the server cwd.
+        project = self.project / "other project"
+        project.mkdir()
+        (self.project / "config.toml").write_text(
+            "check_for_update_on_startup = false\nfeatures.plugins = false\n"
+            f'[projects.{json.dumps(str(project))}]\ntrust_level = "trusted"\n'
+        )
+        port = self.endpoint.rsplit(":", 1)[1]
+        state = self.project / ".codex-discord-bridge"
+        state.mkdir(mode=0o700)
+        store(state / f"server-{port}.key", self.token)
+        env = dict(
+            self.env,
+            HOME=str(self.project),
+            CODEX_DISCORD_CODEX=self.args[0],
+            TERM="xterm-256color",
+        )
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        termios.tcsetwinsize(slave, (40, 120))
+        child = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-B",
+            "-m",
+            "bridge",
+            "local",
+            "--port",
+            port,
+            "--project",
+            str(project),
+            env=env,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            start_new_session=True,
+        )
+        loop = asyncio.get_running_loop()
+
+        def terminal():
+            # Drain output and answer the terminal cursor position query.
+            data = os.read(master, 65536)
+            if b"\x1b[6n" in data:
+                os.write(master, b"\x1b[1;1R")
+
+        loop.add_reader(master, terminal)
+        try:
+            async with asyncio.timeout(12):
+                while True:
+                    self.assertIsNone(child.returncode, "Terminal UI exited")
+                    threads = await self.local.call("thread/loaded/list")
+                    if threads["data"]:
+                        break
+                    await asyncio.sleep(0.1)
+                (tid,) = threads["data"]
+                info = await self.local.call(
+                    "thread/read", threadId=tid, includeTurns=False
+                )
+                self.assertEqual(Path(info["thread"]["cwd"]), project)
+        finally:
+            loop.remove_reader(master)
+            if child.returncode is None:
+                os.killpg(child.pid, signal.SIGHUP)
+            await child.wait()
+
     async def test_thread_sandbox_blocks_inert_endpoints_and_sibling_writes(self):
         # A disposable sibling of the checkout's files, outside the thread's
         # project and temporary roots. Never touch an actual credential or server.
@@ -334,30 +407,39 @@ class LiveServer(ServerFixture):
             unix.bind(str(fake / "socket/rpc"))
             unix.listen()
         probe = """
-import os, socket, sys
+import errno, os, socket, sys
 from pathlib import Path
 fake = Path(sys.argv[1])
-def denied(operation):
+def denied(operation, errors=(errno.EACCES, errno.EPERM)):
     try:
         operation()
-    except PermissionError:
-        return
+    except OSError as exc:
+        if exc.errno in errors:
+            return
+        raise
     raise RuntimeError('unexpected sandbox access')
-with socket.socket() as tcp:
-    tcp.settimeout(2)
-    denied(lambda: tcp.connect(('127.0.0.1', int(sys.argv[2]))))
+def connect(family, address):
+    # Linux may deny socket creation before connect.
+    with socket.socket(family) as sock:
+        sock.settimeout(2)
+        sock.connect(address)
+denied(lambda: connect(socket.AF_INET, ('127.0.0.1', int(sys.argv[2]))))
 if os.name != 'nt':
-    with socket.socket(socket.AF_UNIX) as unix:
-        unix.settimeout(2)
-        denied(lambda: unix.connect(str(fake / 'socket/rpc')))
+    denied(lambda: connect(socket.AF_UNIX, str(fake / 'socket/rpc')))
+if sys.platform == 'linux':
+    # Even with /tmp writable, the host's daemon directory must be masked.
+    daemon = Path('/tmp') / f'codex-daemon-{os.geteuid()}'
+    if any(os.access(daemon, mode) for mode in (os.R_OK, os.W_OK, os.X_OK)):
+        raise RuntimeError('daemon directory accessible')
 for name in ('state', 'env', 'socket'):
-    denied(lambda: (fake / name / 'new').mkdir())
+    denied(lambda: (fake / name / 'new').mkdir(), (errno.EACCES, errno.EPERM, errno.EROFS))
 if sys.argv[3] == 'workspace-write':
     Path('control').mkdir()
 print('isolated')
 """
         for mode in ("read-only", "workspace-write"):
             with self.subTest(mode=mode):
+                self.count = 0
                 args = [
                     sys.executable,
                     "-I",
@@ -797,7 +879,9 @@ desktop.runtime()
             # protected socket, not the actual path passed to the bridge.
             self.endpoint = "unix://" + str(private_socket(Path(self.endpoint[7:])))
         mode = (
-            "workspace-write" if not tcp and sys.platform == "darwin" else "read-only"
+            "workspace-write"
+            if not tcp and sys.platform in ("darwin", "linux")
+            else "read-only"
         )
         await self.shared_turn_and_approval(mode)
 

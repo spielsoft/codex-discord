@@ -83,6 +83,22 @@ class Routing(unittest.IsolatedAsyncioTestCase):
             input=[{"type": "text", "text": "what is happening?"}],
         )
 
+    async def test_text_with_nontext_content_is_not_submitted_in_part(self):
+        for key, extras in enumerate(
+            (
+                {"attachments": [object()]},
+                {"stickers": [object()]},
+                {"poll": object()},
+                {"message_snapshots": [object()]},
+            ),
+            start=1,
+        ):
+            with self.subTest(extras=list(extras)):
+                await self.session.submit(message(id=key, content="Use this", **extras))
+                self.out.say.assert_awaited_with("Text only. Nothing was submitted.")
+                self.out.say.reset_mock()
+        self.server.call.assert_not_awaited()
+
     async def test_old_message_never_starts_a_turn(self):
         old = message(created_at=Obj(timestamp=lambda: 1))
         await self.session.submit(old)

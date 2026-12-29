@@ -21,7 +21,7 @@ in `thread/loaded/list`; a saved conversation ID alone is insufficient.
 it checks the thread ID and project directory, subscribes using `thread/resume`
 and verifies a read-only or workspace-write sandbox with approvals enabled,
 network access off and no writable roots overlapping private bridge storage
-or the socket directory. On macOS the check resolves Codex's socket link
+or the socket directory. On Linux and macOS the check resolves Codex's socket link
 and accounts for the [protected daemon directory](../SECURITY.md#local-trust-boundary)
 within `/tmp`. The Codex reader checks reported settings changes
 even when Discord delivery is paused.
@@ -31,9 +31,11 @@ project or an incompatible settings update stops sharing.
 ### Desktop and CLI
 
 The local UI and bridge must reach the same app-server process. For CLI
-sessions, `serve` starts a local authenticated server and `local` connects
-the CLI. An existing private standard I/O connection cannot accept a second
-client.
+sessions, first check whether the existing daemon already hosts the thread.
+For a fresh server, `serve` starts an authenticated loopback listener and
+`local` connects the CLI with `--remote`. The client passes the project
+explicitly with `--cd` because the server has its own working directory.
+An existing private standard I/O connection cannot accept a second client.
 
 For Desktop, the optional [launcher](../plugins/codex-discord/bridge/desktop.py)
 sets a runtime override for one launch. It adapts ordinary app-server stdio
@@ -85,6 +87,11 @@ overrides before processing queued messages. A mismatch, queue overflow
 or a pause lasting five minutes stops the route. Discord can redeliver
 recent messages on resume; messages older than two minutes at processing
 time are refused. No chat history is fetched.
+
+Discord can also mark an individual server unavailable while the bot
+remains connected. The bridge stops routes for that server because it
+can no longer verify channel access. Check permissions and reconnect those
+routes when the server returns. Routes on other servers stay active.
 
 A terminated Gateway connection or transient Discord send failure can trigger
 up to three reconnect attempts, with delays of 2, 4 and 8 seconds. Each

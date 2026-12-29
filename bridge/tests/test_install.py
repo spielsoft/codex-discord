@@ -178,6 +178,16 @@ class Installer(unittest.TestCase):
                 ):
                     local_command(args, self.base)
 
+    def test_repair_without_cli_override_keeps_selected_executable(self):
+        with patch.object(setup, "build"), patch.object(setup, "verify"):
+            selected = self.base / "original CLI"
+            original = setup.prepare(self.base, codex=selected)
+            with patch.object(setup, "revision", return_value="updated"):
+                replacement = setup.prepare(self.base)
+            self.assertNotEqual(original, replacement)
+            record = json.loads((self.base / "runtime.json").read_text())
+            self.assertEqual(record["codex"], str(selected))
+
     def test_failed_verification_reports_safe_cause(self):
         for results, reason in (
             (

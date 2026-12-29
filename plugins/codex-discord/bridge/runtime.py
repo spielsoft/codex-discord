@@ -23,7 +23,17 @@ async def pump(session, online=None):
 
 
 async def run_route(bot, route, endpoint, bearer, state, started):
+    def reader_failed(error):
+        if not bot.failed.is_set():
+            bot.failure_reason = (
+                str(error)
+                if isinstance(error, BridgeError)
+                else "Codex connection failed. Check the local session."
+            )
+            bot.failed.set()
+
     async with connected(endpoint, bearer) as (server, reader):
+        server.on_failure = reader_failed
         with closing(sqlite3.connect(state)) as db:
             session = Session(route, server, bot, db, bot.failed)
             session.active = await server.attach(route.thread, route.project)
@@ -39,8 +49,10 @@ async def run_route(bot, route, endpoint, bearer, state, started):
                 done, _ = await asyncio.wait(
                     [reader, worker], return_when=asyncio.FIRST_COMPLETED
                 )
-                for task in done:
-                    task.result()
+                if reader in done:
+                    reader.result()
+                if worker in done:
+                    worker.result()
             finally:
                 session.active = None
                 bot.inbox = None

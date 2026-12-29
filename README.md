@@ -88,9 +88,10 @@ receipts live separately in `~/.codex-discord-bridge`.
 
 Choose a read-only or workspace-write conversation with approvals enabled
 and sandbox network access disabled. Keep the bridge installation, state
-and socket directory outside writable roots. On macOS the bridge recognizes
-Codex's protected socket directory under `/private/tmp`. See [Security](SECURITY.md)
-before sharing. The bridge itself needs network access to reach Discord.
+and socket directory outside writable roots. The bridge recognizes Codex's
+protected socket directory under `/tmp` on Linux and `/private/tmp` on macOS.
+See [Security](SECURITY.md) before sharing. The bridge itself needs
+network access to reach Discord.
 
 Open the conversation you want to share and ask:
 
@@ -107,5 +108,21 @@ Installation alone starts nothing. Keep the first bridge process running.
 Later connections on the same server register with that manager. Ask
 `$discord` for status or to disconnect just this conversation. Closing the
 manager disconnects all its channels.
+
+### Linux CLI
+
+Try the existing conversation first. If `check` finds the thread on the
+Codex daemon, use that socket and skip the server launch. Linux hides the
+daemon socket from sandboxed commands. Run the check with approval outside
+the sandbox and leave the conversation's network access disabled.
+
+For a new shared CLI session, substitute the absolute bridge command
+printed by the installer for `BRIDGE`. In one terminal, run
+`BRIDGE serve` and leave it open. In another, change to the project
+directory and run `BRIDGE local --project "$PWD"`. Both commands use
+authenticated loopback on port 46137 by default. Send a first message
+locally, then ask `$discord` to check that conversation and guide pairing.
+For a saved conversation, close the previous writer before adding
+`--thread THREAD_UUID` to `local`.
 
 [Architecture](docs/bridge.md) · [Security](SECURITY.md) · [Development](CONTRIBUTING.md) · [MIT license](LICENSE)

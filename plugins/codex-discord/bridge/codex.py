@@ -11,7 +11,7 @@ from pathlib import Path
 
 from websockets.asyncio.client import connect
 
-CLIENT_VERSION = "0.10.2"
+CLIENT_VERSION = "0.10.3"
 
 
 class BridgeError(Exception):
@@ -22,10 +22,12 @@ class InputRejected(BridgeError):
     """The server rejected this input before accepting it for a turn."""
 
 
-def _macos_daemon_socket(path, tmp):
-    # Codex's Seatbelt policy denies access to this exact per-user subtree
-    # after granting /tmp. Never infer that protection from a name alone.
-    if sys.platform != "darwin" or not re.fullmatch(r"[0-9a-f]{64}", path.name):
+def _protected_daemon_socket(path, tmp):
+    # Codex masks this subtree with bubblewrap on Linux and Seatbelt on macOS.
+    # A general /tmp grant doesn't expose it. Never trust the name alone.
+    if sys.platform not in ("darwin", "linux") or not re.fullmatch(
+        r"[0-9a-f]{64}", path.name
+    ):
         return False
     uid = os.geteuid()
     if path.parent != tmp / f"codex-daemon-{uid}":
@@ -74,7 +76,7 @@ def verify_settings(settings, project, socket_path=None):
             resolved = root.resolve()
             paths = protected
             if socket_dir and not (
-                resolved == tmp and _macos_daemon_socket(socket_path, tmp)
+                resolved == tmp and _protected_daemon_socket(socket_path, tmp)
             ):
                 paths = [*protected, socket_dir]
             if not root.is_absolute() or any(
@@ -115,6 +117,7 @@ class Codex:
         self.ws = ws
         self.socket_path = socket_path
         self.scope = None
+        self.on_failure = None
         self.sequence = 0
         self.pending = {}
         self.events = asyncio.Queue(maxsize=256)
@@ -125,15 +128,21 @@ class Codex:
                 packet = json.loads(data)
                 if "method" in packet:
                     method = packet["method"]
-                    # Do not let Discord's paused queue delay a safety stop.
-                    if method == "thread/settings/updated" and self.scope:
+                    if self.scope:
                         thread, project = self.scope
-                        params = packet["params"]
-                        if params["threadId"] == thread:
+                        params = packet.get("params") or {}
+                        if params.get("threadId") != thread:
+                            continue
+                        # Do not let Discord's paused queue delay a safety stop.
+                        if method == "thread/settings/updated":
                             verify_settings(
                                 params["threadSettings"], project, self.socket_path
                             )
                             continue
+                        if method == "item/completed":
+                            item = params["item"]
+                            if item["type"] not in ("userMessage", "agentMessage"):
+                                continue
                     if "id" in packet or method in (
                         "item/completed",
                         "turn/started",
@@ -148,13 +157,19 @@ class Codex:
                     future = self.pending.get(packet.get("id"))
                     if future and not future.done():
                         future.set_result(packet)
+            raise BridgeError("Codex disconnected. Reattach manually.")
+        except Exception as exc:
+            # Wakeups from asyncio.wait run later. Revoke input and button
+            # callbacks before another ready task can submit work.
+            if self.on_failure:
+                self.on_failure(exc)
+            raise
         finally:
             for future in self.pending.values():
                 if not future.done():
                     future.set_exception(
                         BridgeError("Codex disconnected. Check the local session.")
                     )
-        raise BridgeError("Codex disconnected. Reattach manually.")
 
     async def call(self, method, **params):
         self.sequence += 1

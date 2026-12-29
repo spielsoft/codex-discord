@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import psutil
-from bridge.codex import BridgeError, connected
+from bridge.codex import BridgeError, Codex, connected
 from bridge.runtime import probe
 from websockets.asyncio.server import serve
 
@@ -56,6 +56,32 @@ class Listener(unittest.TestCase):
 
 
 class Transport(unittest.IsolatedAsyncioTestCase):
+    async def test_unrelated_events_do_not_fill_a_paused_route(self):
+        class Socket:
+            async def __aiter__(self):
+                for thread, kind in (
+                    ("other", "userMessage"),
+                    ("target", "commandExecution"),
+                ):
+                    packet = json.dumps(
+                        {
+                            "method": "item/completed",
+                            "params": {"threadId": thread, "item": {"type": kind}},
+                        }
+                    )
+                    for _ in range(257):
+                        yield packet
+                yield json.dumps(
+                    {"method": "turn/started", "params": {"threadId": "target"}}
+                )
+
+        client = Codex(Socket())
+        client.scope = ("target", Path.cwd())
+        with self.assertRaisesRegex(BridgeError, "disconnected"):
+            await client.read()
+        self.assertEqual(client.events.qsize(), 1)
+        self.assertEqual(client.events.get_nowait()["method"], "turn/started")
+
     async def endpoint(self, handler):
         server = await self.enterAsyncContext(serve(handler, "127.0.0.1", 0))
         return f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"

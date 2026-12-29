@@ -107,7 +107,14 @@ class Session:
                 "Message arrived late. Nothing submitted; please resend."
             )
             return
-        if message.attachments or not message.content.strip():
+        # Discord can put text alongside media that isn't a file attachment.
+        if (
+            message.attachments
+            or getattr(message, "stickers", None)
+            or getattr(message, "poll", None) is not None
+            or getattr(message, "message_snapshots", None)
+            or not message.content.strip()
+        ):
             await self.output.say("Text only. Nothing was submitted.")
             return
         if SECRET.search(message.content):

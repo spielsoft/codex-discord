@@ -33,6 +33,9 @@ the Desktop GUI. The sandbox test runs harmless commands in both supported
 modes, against disposable local listeners and stand-in storage. Run from a
 checkout outside writable temporary roots so the stand-ins are not writable
 by the test thread.
+On Linux the suite also opens the native CLI in a pseudoterminal, checks
+the project path on the shared server, and verifies that sandboxed commands
+cannot access Codex's reserved socket directory.
 
 When preparing a release, keep the plugin manifest, launcher metadata and
 Codex client version in sync. Install from the intended marketplace and
@@ -40,8 +43,9 @@ follow the [pairing guide](plugins/codex-discord/skills/discord/references/bridg
 on each target platform. Verify message delivery and both approval surfaces
 using a disposable project. Check that changing permission modes in each
 actual UI stops sharing. On Windows verify a Store launch after an update.
-Keep credentials, local state and personal
-identifiers outside the checkout.
+Keep credentials, local state and personal identifiers outside the checkout.
+Track the [open checks from the 0.10.3 review](docs/review-0.10.3.md)
+as you verify each platform.
 
 ## Launcher artwork
 
