@@ -5,6 +5,28 @@ and skipped two Windows-only checks for process ownership and shortcut
 creation. Tests exercised the native Linux CLI and both Desktop relay
 transports with a simulated GUI, model and Discord connection.
 
+## macOS CLI daemon
+
+On Linux, Codex CLI 0.180.0 reported `daemon_auto_start` enabled. The
+installed bridge found the current thread on the daemon's private Unix
+socket without an explicit `app-server --listen` or `codex --remote` launch.
+The earlier Mac setup may reflect the CLI version or launch configuration.
+We have yet to verify ordinary startup on macOS.
+
+- [ ] Record the macOS version, `codex --version` and the output of
+  `codex features list | grep daemon`. Leave existing settings unchanged.
+- [ ] In a disposable project, start a new chat with plain `codex` and send
+  a first message. From that conversation, run the verified bridge's
+  `check` command without flags, following the
+  [pairing guide](../plugins/codex-discord/skills/discord/references/bridge.md#confirm-the-running-thread-before-setting-up-discord).
+  If the sandbox hides the socket, retry with approval outside the sandbox.
+  No Discord token or live pairing is needed for discovery.
+- [ ] Record whether `check` confirms that exact thread in `thread/loaded/list`
+  and what kind of endpoint it found. Omit identifiers and socket paths.
+  If confirmed, recommend ordinary startup first in the macOS CLI instructions
+  and keep `serve` and `local` as a fallback. A successful CLI check alone
+  leaves the Desktop launcher question open.
+
 ## Native Desktop
 
 Use a disposable project and the [pairing guide](../plugins/codex-discord/skills/discord/references/bridge.md).
